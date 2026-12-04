@@ -1,5 +1,10 @@
-//! Decode the first WebM audio track and trim it on the replay video timeline.
-use std::{fs::File, io::BufReader, path::Path};
+//! Decode a WebM audio track and trim it onto one or more replay video windows.
+use std::{
+    fs::File,
+    io::BufReader,
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
 use lewton::{
     audio::{PreviousWindowRight, read_audio_packet_generic},
@@ -158,18 +163,45 @@ pub fn load(
     video_origin_ns: i64,
     start_ns: i64,
     end_ns: i64,
+    track_index: usize,
 ) -> Result<Option<Audio>, String> {
-    if start_ns < 0 || end_ns <= start_ns {
-        return Err("неверные границы аудио".into());
+    let mut batch = load_batch(
+        path,
+        video_origin_ns,
+        track_index,
+        &[(start_ns, end_ns)],
+        None,
+    )?;
+    Ok(batch.pop().flatten())
+}
+
+/// Decode the selected audio track once and slice PCM buffers for all requested windows.
+pub fn load_batch(
+    path: &Path,
+    video_origin_ns: i64,
+    track_index: usize,
+    windows: &[(i64, i64)],
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Option<Audio>>, String> {
+    if windows.is_empty() {
+        return Ok(Vec::new());
+    }
+    for &(start_ns, end_ns) in windows {
+        if start_ns < 0 || end_ns <= start_ns {
+            return Err("неверные границы аудио".into());
+        }
     }
     let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let mut demux = MatroskaFile::open(BufReader::new(file)).map_err(|e| e.to_string())?;
-    let Some(track) = demux
+    let mut audio_tracks = demux
         .tracks()
         .iter()
-        .find(|track| track.track_type() == TrackType::Audio)
-    else {
-        return Ok(None);
+        .filter(|track| track.track_type() == TrackType::Audio);
+    let Some(track) = audio_tracks.nth(track_index) else {
+        if track_index == 0 {
+            return Ok((0..windows.len()).map(|_| None).collect());
+        }
+        return Err(format!("Звуковая дорожка #{track_index} отсутствует"));
     };
     let number = track.track_number().get();
     let codec = track.codec_id();
@@ -185,29 +217,45 @@ pub fn load(
     }
     let codec_delay = decoder.delay_ns(track.codec_delay())?;
     let scale = demux.info().timestamp_scale().get();
-    let start = sample_index(
-        video_origin_ns
-            .checked_add(start_ns)
-            .ok_or("переполнение времени аудио")?,
-        sample_rate,
-    );
-    let length = sample_index(end_ns - start_ns, sample_rate);
-    let end = start + length;
     let n = channels as usize;
-    let value_count = usize::try_from(length)
-        .ok()
-        .and_then(|frames| frames.checked_mul(n))
-        .ok_or("слишком большое аудиоокно")?;
-    let mut pcm = Vec::new();
-    pcm.try_reserve_exact(value_count)
-        .map_err(|e| e.to_string())?;
-    pcm.resize(value_count, 0);
+
+    struct TargetWindow {
+        start: i64,
+        end: i64,
+        pcm: Vec<i16>,
+    }
+
+    let mut targets = Vec::with_capacity(windows.len());
+    let mut max_end = i64::MIN;
+    for &(start_ns, end_ns) in windows {
+        let start = sample_index(
+            video_origin_ns
+                .checked_add(start_ns)
+                .ok_or("переполнение времени аудио")?,
+            sample_rate,
+        );
+        let length = sample_index(end_ns - start_ns, sample_rate);
+        let end = start + length;
+        max_end = max_end.max(end);
+        let value_count = usize::try_from(length)
+            .ok()
+            .and_then(|frames| frames.checked_mul(n))
+            .ok_or("слишком большое аудиоокно")?;
+        let mut pcm = Vec::new();
+        pcm.try_reserve_exact(value_count)
+            .map_err(|e| e.to_string())?;
+        pcm.resize(value_count, 0);
+        targets.push(TargetWindow { start, end, pcm });
+    }
 
     let mut frame = Frame::default();
     let mut decoded = Vec::new();
     let mut previous_tick = None;
     let mut next_sample: Option<i64> = None;
     while demux.next_frame(&mut frame).map_err(|e| e.to_string())? {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Операция отменена".into());
+        }
         if frame.track != number {
             continue;
         }
@@ -225,25 +273,33 @@ pub fn load(
                     || nominal.abs_diff(*next) <= u64::from(sample_rate / 500)
             })
             .unwrap_or(nominal);
-        if at >= end {
+        if at >= max_end {
             break;
         }
         decoder.decode(&frame.data, &mut decoded)?;
         let packet_end = at + (decoded.len() / n) as i64;
         previous_tick = Some(frame.timestamp);
         next_sample = Some(packet_end);
-        let left = start.max(at);
-        let right = end.min(packet_end);
-        if left < right {
-            let source = (left - at) as usize * n;
-            let target = (left - start) as usize * n;
-            let values = (right - left) as usize * n;
-            pcm[target..target + values].copy_from_slice(&decoded[source..source + values]);
+        for target in &mut targets {
+            let left = target.start.max(at);
+            let right = target.end.min(packet_end);
+            if left < right {
+                let source = (left - at) as usize * n;
+                let dst = (left - target.start) as usize * n;
+                let values = (right - left) as usize * n;
+                target.pcm[dst..dst + values].copy_from_slice(&decoded[source..source + values]);
+            }
         }
     }
-    Ok(Some(Audio {
-        sample_rate,
-        channels,
-        pcm,
-    }))
+
+    Ok(targets
+        .into_iter()
+        .map(|target| {
+            Some(Audio {
+                sample_rate,
+                channels,
+                pcm: target.pcm,
+            })
+        })
+        .collect())
 }

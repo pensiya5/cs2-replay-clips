@@ -8,10 +8,16 @@ use std::{
 use matroska_demuxer::{Frame, MatrixCoefficients, MatroskaFile, TrackType};
 use rav1d::include::dav1d::headers::Dav1dMatrixCoefficients;
 
+use crate::params::{AudioTrackInfo, VideoMetadata};
+
 use super::{
     Result,
     decoder::{Decoder, Packet, Picture, has_sequence_header},
+    frames::render_rgb24,
 };
+
+const NS_PER_SEC: i64 = 1_000_000_000;
+const MAX_PREROLL_BYTES: usize = 64 * 1024 * 1024;
 
 pub struct Video {
     demux: MatroskaFile<BufferedFile>,
@@ -64,17 +70,19 @@ impl Video {
         })
     }
 
-    /// Start on a validated keyframe at or before pts_ns, if one is found.
+    /// Start on the latest validated keyframe at or before `pts_ns`, if one is found.
     pub fn open_at_keyframe(
         path: &Path,
         threads: i32,
         pts_ns: i64,
     ) -> Result<Option<(Self, Picture)>> {
-        let search_start = pts_ns.saturating_sub(10_000_000_000);
-        if search_start <= 0 {
+        if pts_ns <= 2 * NS_PER_SEC {
             return Ok(None);
         }
-        if let Ok(Some(positioned)) = Self::seek_near_keyframe(path, threads, search_start, pts_ns)
+        let search_start = pts_ns.saturating_sub(10 * NS_PER_SEC);
+        if search_start > 0
+            && let Ok(Some(positioned)) =
+                Self::seek_near_keyframe(path, threads, search_start, pts_ns)
         {
             return Ok(Some(positioned));
         }
@@ -91,69 +99,62 @@ impl Video {
         video
             .demux
             .seek(u64::try_from(search_start)? / video.timestamp_scale_ns)?;
-        while video.demux.next_frame(&mut video.frame)? {
-            if video.frame.track != video.track {
-                continue;
-            }
-            let packet_pts = video.packet_pts()?;
-            if packet_pts > target {
-                break;
-            }
-            if video.is_keyframe_candidate() {
-                video.frame_ready = true;
-                return video.start_on_keyframe(packet_pts);
-            }
-        }
-        Ok(None)
+        video.collect_last_keyframe_gop(target)
     }
 
     // A Cue can point to an unusable offset in matroska-demuxer 0.8.1.
-    // Scan compressed packets and retain only the current GOP through target.
+    // Scan compressed packets and retain only the latest GOP through target.
     fn scan_for_keyframe(
         path: &Path,
         threads: i32,
         target: i64,
     ) -> Result<Option<(Self, Picture)>> {
-        const MAX_PREROLL_BYTES: usize = 64 * 1024 * 1024;
-        let mut video = Self::open(path, threads)?;
+        let video = Self::open(path, threads)?;
+        video.collect_last_keyframe_gop(target)
+    }
+
+    fn collect_last_keyframe_gop(mut self, target: i64) -> Result<Option<(Self, Picture)>> {
         let mut key_pts = None;
         let mut bytes = 0_usize;
-        while video.demux.next_frame(&mut video.frame)? {
-            if video.frame.track != video.track {
+        while self.demux.next_frame(&mut self.frame)? {
+            if self.frame.track != self.track {
                 continue;
             }
-            let pts = video.packet_pts()?;
+            let pts = self.packet_pts()?;
             if pts > target {
-                video.frame_ready = true;
+                self.frame_ready = true;
                 break;
             }
-            if video.is_keyframe_candidate() {
+            if self.is_keyframe_candidate() {
                 key_pts = Some(pts);
                 bytes = 0;
-                video.preroll.clear();
+                self.preroll.clear();
             }
             if key_pts.is_some() {
-                bytes = bytes.saturating_add(video.frame.data.len());
+                bytes = bytes.saturating_add(self.frame.data.len());
                 if bytes > MAX_PREROLL_BYTES {
                     key_pts = None;
-                    video.preroll.clear();
+                    self.preroll.clear();
                 } else {
-                    video.preroll.push_back((video.frame.data.clone(), pts));
+                    self.preroll.push_back((self.frame.data.clone(), pts));
                 }
             }
         }
         match key_pts {
-            Some(pts) => video.start_on_keyframe(pts),
+            Some(pts) => self.start_on_keyframe(pts),
             None => Ok(None),
         }
     }
 
     fn is_keyframe_candidate(&self) -> bool {
-        !self.frame.is_invisible
-            && self
-                .frame
-                .is_keyframe
-                .unwrap_or_else(|| has_sequence_header(&self.frame.data))
+        if self.frame.is_invisible {
+            return false;
+        }
+        match self.frame.is_keyframe {
+            Some(true) => self.pending.is_some() || has_sequence_header(&self.frame.data),
+            Some(false) => false,
+            None => has_sequence_header(&self.frame.data),
+        }
     }
 
     fn start_on_keyframe(mut self, key_pts: i64) -> Result<Option<(Self, Picture)>> {
@@ -216,6 +217,173 @@ impl Video {
             .ok_or("Matroska timestamp overflow")?;
         Ok(i64::try_from(pts)?)
     }
+}
+
+/// Inspect WebM container metadata, falling back to packet scanning when duration/FPS are missing.
+pub fn probe_metadata(path: &Path) -> std::result::Result<VideoMetadata, String> {
+    let mut demux = MatroskaFile::open(
+        BufferedFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
+    )
+    .map_err(|e| e.to_string())?;
+    let scale = demux.info().timestamp_scale().get();
+    let header_duration = demux
+        .info()
+        .duration()
+        .map(|d| d * (scale as f64 / NS_PER_SEC as f64))
+        .filter(|d| d.is_finite() && *d > 0.0);
+
+    let video_track = demux
+        .tracks()
+        .iter()
+        .find(|track| track.track_type() == TrackType::Video)
+        .ok_or("В WebM отсутствует видеодорожка")?;
+    let video_track_num = video_track.track_number().get();
+    let codec = video_track.codec_id().to_string();
+    if codec != "V_AV1" {
+        return Err(format!("Ожидается видео AV1 (V_AV1), получен {codec}"));
+    }
+    let video_info = video_track
+        .video()
+        .ok_or("В WebM отсутствуют параметры видеодорожки")?;
+    let width =
+        u32::try_from(video_info.pixel_width().get()).map_err(|_| "Слишком большая ширина")?;
+    let height =
+        u32::try_from(video_info.pixel_height().get()).map_err(|_| "Слишком большая высота")?;
+
+    let header_fps = video_track.default_duration().map(|d| {
+        (NS_PER_SEC as f64 / d.get() as f64)
+            .round()
+            .clamp(1.0, 240.0) as u32
+    });
+
+    let audio_tracks: Vec<AudioTrackInfo> = demux
+        .tracks()
+        .iter()
+        .filter(|track| track.track_type() == TrackType::Audio)
+        .enumerate()
+        .map(|(index, track)| {
+            let audio = track.audio();
+            AudioTrackInfo {
+                index,
+                track_number: track.track_number().get(),
+                codec: track.codec_id().to_string(),
+                sample_rate: audio.map(|a| {
+                    a.output_sampling_frequency()
+                        .unwrap_or_else(|| a.sampling_frequency())
+                        .round() as u32
+                }),
+                channels: audio.map(|a| a.channels().get() as u32),
+            }
+        })
+        .collect();
+
+    let mut frame = Frame::default();
+    let mut first_video_pts: Option<i64> = None;
+    let mut last_video_pts: Option<i64> = None;
+    let mut last_any_pts: Option<i64> = None;
+    let mut deltas = Vec::new();
+    let mut prev_video_pts: Option<i64> = None;
+
+    let need_full_scan = header_duration.is_none();
+    let need_fps = header_fps.is_none();
+    while demux.next_frame(&mut frame).map_err(|e| e.to_string())? {
+        let pts = frame
+            .timestamp
+            .checked_mul(scale)
+            .and_then(|ns| i64::try_from(ns).ok())
+            .ok_or("Переполнение времени WebM")?;
+        last_any_pts = Some(last_any_pts.map_or(pts, |prev| prev.max(pts)));
+        if frame.track == video_track_num && !frame.is_invisible {
+            if first_video_pts.is_none() {
+                first_video_pts = Some(pts);
+            }
+            last_video_pts = Some(last_video_pts.map_or(pts, |prev| prev.max(pts)));
+            if let Some(prev) = prev_video_pts
+                && pts > prev
+                && deltas.len() < 64
+            {
+                deltas.push(pts - prev);
+            }
+            prev_video_pts = Some(pts);
+            if !need_full_scan && (!need_fps || deltas.len() >= 30) {
+                break;
+            }
+        }
+    }
+
+    let origin_ns = first_video_pts.ok_or("В WebM отсутствуют видеокадры")?;
+    let estimated_frame_ns = if deltas.is_empty() {
+        header_fps.map_or(NS_PER_SEC / 60, |f| NS_PER_SEC / i64::from(f))
+    } else {
+        deltas.sort_unstable();
+        deltas[deltas.len() / 2]
+    };
+
+    let fps = header_fps.unwrap_or_else(|| {
+        (NS_PER_SEC as f64 / estimated_frame_ns.max(1) as f64)
+            .round()
+            .clamp(1.0, 240.0) as u32
+    });
+    let fps_estimated = header_fps.is_none();
+
+    let (duration_sec, duration_estimated) = if let Some(dur) = header_duration {
+        (dur, false)
+    } else {
+        let end_pts = last_video_pts
+            .or(last_any_pts)
+            .unwrap_or(origin_ns)
+            .saturating_add(estimated_frame_ns);
+        let span = (end_pts - origin_ns).max(1) as f64 / NS_PER_SEC as f64;
+        (span, true)
+    };
+
+    if duration_sec <= 0.0 || !duration_sec.is_finite() {
+        return Err("Некорректная длительность WebM".into());
+    }
+
+    Ok(VideoMetadata {
+        duration_sec,
+        duration_estimated,
+        fps,
+        fps_estimated,
+        width,
+        height,
+        codec,
+        origin_ns,
+        audio_tracks,
+    })
+}
+
+/// Decode and render a single RGB24 preview frame near `time_sec` (for GUI preview).
+pub fn render_preview_frame(
+    path: &Path,
+    time_sec: f64,
+) -> std::result::Result<(usize, usize, Vec<u8>), String> {
+    let mut video = Video::open(path, 4).map_err(|e| e.to_string())?;
+    let mut current = video
+        .next_picture()
+        .map_err(|e| e.to_string())?
+        .ok_or("Нет кадров видео")?;
+    let origin = current.pts_ns();
+    let offset_ns = (time_sec.max(0.0) * NS_PER_SEC as f64).round() as i64;
+    let target = origin.saturating_add(offset_ns);
+    if let Ok(Some((positioned, picture))) = Video::open_at_keyframe(path, 4, target) {
+        video = positioned;
+        current = picture;
+    }
+    while current.pts_ns() < target {
+        let Some(next) = video.next_picture().map_err(|e| e.to_string())? else {
+            break;
+        };
+        if next.pts_ns() > target {
+            break;
+        }
+        current = next;
+    }
+    let (width, height) = current.dimensions();
+    let mut rgb = Vec::new();
+    render_rgb24(&current, &mut rgb).map_err(|e| e.to_string())?;
+    Ok((width, height, rgb))
 }
 
 fn matrix_code(matrix: MatrixCoefficients) -> Dav1dMatrixCoefficients {

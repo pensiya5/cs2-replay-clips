@@ -4,7 +4,7 @@ use std::{
 };
 
 use super::{
-    FPS, Pixel, Top, dice,
+    Pixel, Top, dice,
     glyphs::{FEED_NAMES, FEED_ROWS, SUBJECT_ROWS},
     rounded, spread,
 };
@@ -120,11 +120,11 @@ pub(super) fn subject_kills(top: &Top, pitch: isize) -> HashSet<Key> {
             })
         });
         let mut scores = [0.0_f64; 10];
-        for side in 0..2 {
+        for (side, side_victim) in victim.iter().enumerate() {
             for dy in 0..5 {
                 for dx in 0..5 {
                     let rows: [u128; 16] =
-                        std::array::from_fn(|row| (victim[side][dy + row] >> dx) & ((1 << 62) - 1));
+                        std::array::from_fn(|row| (side_victim[dy + row] >> dx) & ((1 << 62) - 1));
                     for (name, glyph) in FEED_ROWS.iter().enumerate() {
                         let i = 5 * side + name;
                         scores[i] = scores[i].max(dice(&rows, glyph, feed_pixels[name]));
@@ -255,7 +255,7 @@ impl Corner {
         ))
     }
 
-    fn killer(&self, y: usize, victim_x: usize) -> Option<&'static str> {
+    fn killer(&self, y: usize, victim_x: usize) -> Option<(Option<usize>, &'static str)> {
         if y < 9 {
             return None;
         }
@@ -327,7 +327,7 @@ impl Corner {
                                 .iter()
                                 .any(|&c| c > 10.0);
                         if direct || with_icon {
-                            matches.push((score, name, x));
+                            matches.push((score, side, name, x));
                         }
                     }
                 }
@@ -337,21 +337,28 @@ impl Corner {
         let first = matches
             .iter()
             .filter(|m| m.0 >= cutoff)
-            .map(|m| m.2)
+            .map(|m| m.3)
             .min()?;
-        let mut names = matches
+        let filtered: Vec<_> = matches
             .into_iter()
-            .filter(|m| m.0 >= cutoff && m.2 <= first + 6)
-            .map(|m| m.1);
-        let name = names.next()?;
-        names.all(|i| i == name).then_some(FEED_NAMES[name])
+            .filter(|m| m.0 >= cutoff && m.3 <= first + 6)
+            .collect();
+        let (_, first_side, first_name, _) = *filtered.first()?;
+        if !filtered.iter().all(|m| m.2 == first_name) {
+            return None;
+        }
+        let side = filtered
+            .iter()
+            .all(|m| m.1 == first_side)
+            .then_some(first_side);
+        Some((side, FEED_NAMES[first_name]))
     }
 }
 
 pub(super) struct FeedEntry {
     pub(super) first_seen: f64,
     pub(super) last_seen: f64,
-    pub(super) killer: Option<&'static str>,
+    pub(super) killer: Option<(Option<usize>, &'static str)>,
 }
 
 pub(super) struct KillFeed {
@@ -361,10 +368,10 @@ pub(super) struct KillFeed {
 }
 
 impl KillFeed {
-    pub(super) fn new(pitch: isize) -> Self {
+    pub(super) fn new(pitch: isize, fps: f64) -> Self {
         Self {
             scale: pitch as f64 / 58.0,
-            sample_gap: 1.25 / FPS,
+            sample_gap: 1.25 / fps,
             rows: HashMap::new(),
         }
     }

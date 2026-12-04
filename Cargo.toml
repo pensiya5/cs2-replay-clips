@@ -3,23 +3,32 @@ name = "cs2-replay-clips"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.100"
-description = "Extract CS2 death episodes from AV1 WebM replays and export them to MP4 on Windows"
+description = "Extract CS2 death episodes from AV1 WebM replays and export them to MP4 on Windows, Linux, and macOS"
 license = "MIT"
 readme = "README.md"
 publish = false
 
 [features]
-default = ["asm"]
+default = ["asm", "gui", "builtin-encoder"]
 asm = ["rav1d/asm"]
+gui = ["dep:eframe", "dep:rfd"]
+builtin-encoder = ["dep:openh264", "dep:zvidlib-aac-encoder", "dep:zvidlib-container", "dep:zvidlib-core"]
 
 [dependencies]
-serde_json = "1"
-
-[target.'cfg(windows)'.dependencies]
 libc = "0.2"
 lewton = { version = "=0.10.2", default-features = false }
 matroska-demuxer = "=0.8.1"
 opus-decoder = "=0.1.1"
 rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tempfile = "3"
+openh264 = { version = "0.9", optional = true }
+zvidlib-aac-encoder = { version = "0.5", optional = true }
+zvidlib-container = { version = "=0.5.796", optional = true }
+zvidlib-core = { version = "=0.5.796", optional = true }
+eframe = { version = "0.38", optional = true, default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "glow", "persistence", "x11", "wayland"] }
+rfd = { version = "0.18", optional = true }
+
+[target.'cfg(windows)'.dependencies]
 windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_Foundation"] }

@@ -10,11 +10,16 @@ use std::{
 
 use windows::{
     Win32::{
+        Foundation::RPC_E_CHANGED_MODE,
         Media::MediaFoundation::*,
         System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize},
     },
     core::{GUID, PCWSTR},
 };
+
+use crate::params::H264Profile;
+
+use super::{ClipSink, FramePixelFormat, SinkConfig};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -22,22 +27,38 @@ fn mf<T>(operation: &str, result: windows::core::Result<T>) -> Result<T> {
     result.map_err(|error| format!("{operation}: {error}"))
 }
 
-struct Runtime(PhantomData<Rc<()>>);
+struct Runtime {
+    should_uninit_com: bool,
+    _not_send: PhantomData<Rc<()>>,
+}
 
 impl Runtime {
     fn start() -> Result<Self> {
-        // SAFETY: Thread-local COM initialization is balanced in Drop.
+        // SAFETY: Thread-local COM initialization is balanced in Drop when initialized here.
         unsafe {
-            mf(
-                "CoInitializeEx",
-                CoInitializeEx(None, COINIT_MULTITHREADED).ok(),
-            )?;
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let should_uninit_com = if hr.is_ok() {
+                true
+            } else if hr == RPC_E_CHANGED_MODE {
+                // Already initialized (e.g. GUI STA thread); do not uninitialize on drop.
+                false
+            } else {
+                return Err(format!(
+                    "CoInitializeEx: {}",
+                    windows::core::Error::from_hresult(hr)
+                ));
+            };
             if let Err(error) = mf("MFStartup", MFStartup(MF_VERSION, MFSTARTUP_FULL)) {
-                CoUninitialize();
+                if should_uninit_com {
+                    CoUninitialize();
+                }
                 return Err(error);
             }
+            Ok(Self {
+                should_uninit_com,
+                _not_send: PhantomData,
+            })
         }
-        Ok(Self(PhantomData))
     }
 }
 
@@ -47,48 +68,29 @@ impl Drop for Runtime {
         // and its COM references are released before shutdown.
         unsafe {
             let _ = MFShutdown();
-            CoUninitialize();
+            if self.should_uninit_com {
+                CoUninitialize();
+            }
         }
     }
 }
 
-pub struct Mp4Sink {
+pub struct MediaFoundationSink {
     writer: IMFSinkWriter,
     video_stream: u32,
     audio_stream: Option<AudioStream>,
-    width: usize,
-    height: usize,
-    nv12: Vec<u8>,
+    expected_nv12_len: usize,
     _runtime: Runtime,
 }
 
 struct AudioStream {
     index: u32,
-    rate: u32,
     channels: usize,
 }
 
-impl Mp4Sink {
-    pub fn new(
-        path: &Path,
-        width: u32,
-        height: u32,
-        fps: u32,
-        audio: Option<(u32, u32)>,
-    ) -> Result<Self> {
-        if !(2..=8192).contains(&width)
-            || !(2..=8192).contains(&height)
-            || !width.is_multiple_of(2)
-            || !height.is_multiple_of(2)
-            || fps == 0
-        {
-            return Err("H.264 requires positive even dimensions and a positive frame rate".into());
-        }
-        if audio.is_some_and(|(rate, channels)| {
-            !matches!(rate, 44_100 | 48_000) || !matches!(channels, 1 | 2)
-        }) {
-            return Err("AAC output requires 44.1 or 48 kHz mono/stereo PCM".into());
-        }
+impl MediaFoundationSink {
+    pub fn new(path: &Path, config: &SinkConfig) -> Result<Self> {
+        config.validate()?;
         let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
         if wide.contains(&0) {
             return Err("MP4 path contains a NUL character".into());
@@ -103,39 +105,45 @@ impl Mp4Sink {
                 MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, None),
             )?
         };
-        let video_stream = configure_video(&writer, width, height, fps)?;
-        let audio_stream = audio
-            .map(|(rate, channels)| configure_audio(&writer, rate, channels))
+        let video_stream = configure_video(&writer, config)?;
+        let audio_stream = config
+            .audio
+            .as_ref()
+            .map(|audio| {
+                configure_audio(
+                    &writer,
+                    audio.sample_rate,
+                    audio.channels,
+                    audio.bitrate_kbps,
+                )
+            })
             .transpose()?;
         // SAFETY: All stream types have been configured on this sink writer.
         unsafe { mf("BeginWriting", writer.BeginWriting())? };
-        let (width, height) = (width as usize, height as usize);
+        let expected_nv12_len = config.width as usize * config.height as usize * 3 / 2;
         Ok(Self {
             writer,
             video_stream,
             audio_stream,
-            width,
-            height,
-            nv12: vec![0; width * height * 3 / 2],
+            expected_nv12_len,
             _runtime: runtime,
         })
     }
+}
 
-    pub fn video(&mut self, rgb: &[u8], pts_ns: i64, duration_ns: i64) -> Result<()> {
-        if rgb.len() != self.width * self.height * 3 {
-            return Err("RGB frame size differs from the configured video size".into());
-        }
-        rgb_to_nv12(rgb, &mut self.nv12, self.width, self.height);
-        write_sample(
-            &self.writer,
-            self.video_stream,
-            &self.nv12,
-            pts_ns,
-            duration_ns,
-        )
+impl ClipSink for MediaFoundationSink {
+    fn preferred_pixel_format(&self) -> FramePixelFormat {
+        FramePixelFormat::Nv12
     }
 
-    pub fn audio(&mut self, pcm: &[i16], pts_ns: i64) -> Result<()> {
+    fn write_video(&mut self, nv12: &[u8], pts_ns: i64, duration_ns: i64) -> Result<()> {
+        if nv12.len() != self.expected_nv12_len {
+            return Err("NV12 frame size differs from the configured video size".into());
+        }
+        write_sample(&self.writer, self.video_stream, nv12, pts_ns, duration_ns)
+    }
+
+    fn write_audio(&mut self, pcm: &[i16], pts_ns: i64, duration_ns: i64) -> Result<()> {
         let stream = self
             .audio_stream
             .as_ref()
@@ -143,11 +151,6 @@ impl Mp4Sink {
         if !pcm.len().is_multiple_of(stream.channels) || pcm.is_empty() {
             return Err("PCM buffer must contain complete audio frames".into());
         }
-        let frames = i128::try_from(pcm.len() / stream.channels).map_err(|err| err.to_string())?;
-        let duration_ns = i64::try_from(
-            (frames * 1_000_000_000 + i128::from(stream.rate / 2)) / i128::from(stream.rate),
-        )
-        .map_err(|err| err.to_string())?;
         // SAFETY: Windows uses little-endian i16. All elements are initialized,
         // and the byte view has the same bounds and lifetime as the PCM slice.
         let bytes = unsafe {
@@ -156,27 +159,32 @@ impl Mp4Sink {
         write_sample(&self.writer, stream.index, bytes, pts_ns, duration_ns)
     }
 
-    pub fn finish(self) -> Result<()> {
+    fn finish(self: Box<Self>) -> Result<()> {
         // SAFETY: The writer is initialized and owned by this thread.
         unsafe { mf("Finalize MP4", self.writer.Finalize()) }
     }
 }
 
-fn configure_video(writer: &IMFSinkWriter, width: u32, height: u32, fps: u32) -> Result<u32> {
+fn configure_video(writer: &IMFSinkWriter, config: &SinkConfig) -> Result<u32> {
+    let (width, height, fps) = (config.width, config.height, config.fps);
+    let profile = match config.profile {
+        H264Profile::Baseline => eAVEncH264VProfile_Base.0 as u32,
+        H264Profile::Main => eAVEncH264VProfile_Main.0 as u32,
+        H264Profile::High => eAVEncH264VProfile_High.0 as u32,
+    };
+    let bitrate = config.effective_video_bitrate_bps();
     // SAFETY: Media Foundation is active and the media types remain alive for
     // their COM calls. Packed attributes store their numerator in the high bits.
     unsafe {
         let output = mf("create H.264 media type", MFCreateMediaType())?;
         video_type(&output, &MFVideoFormat_H264, width, height, fps)?;
-        let bitrate = ((u64::from(width) * u64::from(height)).saturating_mul(u64::from(fps)) / 8)
-            .clamp(500_000, 24_000_000) as u32;
         mf(
             "set H.264 bitrate",
             output.SetUINT32(&MF_MT_AVG_BITRATE, bitrate),
         )?;
         mf(
             "set H.264 profile",
-            output.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32),
+            output.SetUINT32(&MF_MT_MPEG2_PROFILE, profile),
         )?;
         let stream = mf("AddStream(H.264)", writer.AddStream(&output))?;
         let input = mf("create NV12 media type", MFCreateMediaType())?;
@@ -245,14 +253,33 @@ fn video_type(
     }
 }
 
-fn configure_audio(writer: &IMFSinkWriter, rate: u32, channels: u32) -> Result<AudioStream> {
+fn mf_aac_bytes_per_sec(bitrate_kbps: u32) -> u32 {
+    // Windows Media Foundation AAC encoder accepts only 96, 128, 160, or 192 kbps.
+    if bitrate_kbps <= 112 {
+        12_000
+    } else if bitrate_kbps <= 144 {
+        16_000
+    } else if bitrate_kbps <= 176 {
+        20_000
+    } else {
+        24_000
+    }
+}
+
+fn configure_audio(
+    writer: &IMFSinkWriter,
+    rate: u32,
+    channels: u32,
+    bitrate_kbps: u32,
+) -> Result<AudioStream> {
+    let bytes_per_sec = mf_aac_bytes_per_sec(bitrate_kbps);
     // SAFETY: Both types supply the attributes required by the AAC encoder.
     unsafe {
         let output = mf("create AAC media type", MFCreateMediaType())?;
         audio_type(&output, &MFAudioFormat_AAC, rate, channels)?;
         mf(
             "set AAC bitrate",
-            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16_000),
+            output.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bytes_per_sec),
         )?;
         mf(
             "set raw AAC payload",
@@ -275,7 +302,6 @@ fn configure_audio(writer: &IMFSinkWriter, rate: u32, channels: u32) -> Result<A
         )?;
         Ok(AudioStream {
             index,
-            rate,
             channels: channels as usize,
         })
     }
@@ -325,10 +351,7 @@ fn write_sample(
         .checked_add(duration_ns)
         .ok_or("MP4 sample time overflow")?;
     let time = pts_ns / 100;
-    let duration = end_ns / 100 - time;
-    if duration == 0 {
-        return Err("MP4 sample duration is shorter than 100 ns".into());
-    }
+    let duration = (end_ns / 100 - time).max(1);
     let size = u32::try_from(bytes.len()).map_err(|error| error.to_string())?;
     // SAFETY: A successfully locked memory buffer has at least the capacity
     // requested from MFCreateMemoryBuffer. The data is copied before unlocking.
@@ -347,37 +370,51 @@ fn write_sample(
     }
 }
 
-fn rgb_to_nv12(rgb: &[u8], nv12: &mut [u8], width: usize, height: usize) {
-    let pixels = width * height;
-    let (y, uv) = nv12.split_at_mut(pixels);
-    // Integer BT.709 limited-range coefficients scaled by 256.
-    for (source, luma) in rgb.chunks_exact(3).zip(y) {
-        let (r, g, b) = (
-            i32::from(source[0]),
-            i32::from(source[1]),
-            i32::from(source[2]),
-        );
-        *luma = (16 + ((47 * r + 157 * g + 16 * b + 128) >> 8)).clamp(16, 235) as u8;
-    }
-    for (pair, chroma) in rgb
-        .chunks_exact(2 * width * 3)
-        .zip(uv.chunks_exact_mut(width))
-    {
-        let (top, bottom) = pair.split_at(width * 3);
-        for ((top, bottom), dest) in top
-            .chunks_exact(6)
-            .zip(bottom.chunks_exact(6))
-            .zip(chroma.chunks_exact_mut(2))
-        {
-            let sum = |i| {
-                i32::from(top[i])
-                    + i32::from(top[i + 3])
-                    + i32::from(bottom[i])
-                    + i32::from(bottom[i + 3])
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sink::AudioSinkConfig;
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+
+    #[test]
+    fn media_foundation_writes_mp4_even_on_sta_thread() {
+        std::thread::spawn(|| {
+            // Simulate a GUI thread that already initialized COM in STA mode.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mf_test.mp4");
+            let config = SinkConfig {
+                width: 64,
+                height: 64,
+                fps: 30,
+                profile: H264Profile::Main,
+                video_bitrate_kbps: Some(600),
+                audio: Some(AudioSinkConfig {
+                    sample_rate: 48_000,
+                    channels: 2,
+                    bitrate_kbps: 192,
+                }),
             };
-            let (r, g, b) = (sum(0), sum(1), sum(2));
-            dest[0] = (128 + ((-26 * r - 87 * g + 112 * b + 512) >> 10)).clamp(16, 240) as u8;
-            dest[1] = (128 + ((112 * r - 102 * g - 10 * b + 512) >> 10)).clamp(16, 240) as u8;
-        }
+            let mut sink = MediaFoundationSink::new(&path, &config).unwrap();
+            let nv12 = vec![128_u8; 64 * 64 * 3 / 2];
+            let frame_ns = 1_000_000_000 / 30;
+            for i in 0..10 {
+                sink.write_video(&nv12, i * frame_ns, frame_ns).unwrap();
+            }
+            let pcm = vec![0_i16; 2048 * 2];
+            sink.write_audio(&pcm, 0, 42_666_667).unwrap();
+            Box::new(sink).finish().unwrap();
+
+            let bytes = std::fs::read(&path).unwrap();
+            assert!(bytes.len() > 256);
+            assert_eq!(&bytes[4..8], b"ftyp");
+            unsafe {
+                CoUninitialize();
+            }
+        })
+        .join()
+        .unwrap();
     }
 }

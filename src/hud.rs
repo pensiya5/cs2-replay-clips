@@ -3,16 +3,22 @@ mod feed;
 mod glyphs;
 mod roster;
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, VecDeque},
+    path::Path,
+    sync::atomic::{AtomicBool, Ordering},
+};
 
-use crate::video::{frames::render_rgb24, webm::Video};
+use crate::{
+    params::{DetectorParams, ProgressStage},
+    video::{frames::render_top_rgb24, webm::Video},
+};
 use serde_json::{Value, json};
 
 use feed::{KillFeed, subject_kills};
 use roster::{Roster, calibrate};
 
-const FPS: f64 = 2.0;
-const CALIBRATION_SECONDS: f64 = 20.0;
+const CALIBRATION_BUFFER_SECONDS: f64 = 20.0;
 
 type Pixel = [i16; 3];
 
@@ -73,6 +79,8 @@ struct Player {
 }
 
 struct Tracker {
+    fps: f64,
+    confirm_sec: f64,
     roster: Roster,
     players: [Player; 10],
     last_clock: Option<(f64, i32)>,
@@ -81,9 +89,11 @@ struct Tracker {
 }
 
 impl Tracker {
-    fn new(roster: Roster) -> Self {
+    fn new(roster: Roster, fps: f64, confirm_sec: f64) -> Self {
         Self {
-            feed: KillFeed::new(roster.pitch()),
+            fps,
+            confirm_sec,
+            feed: KillFeed::new(roster.pitch(), fps),
             roster,
             players: [Player::default(); 10],
             last_clock: None,
@@ -118,7 +128,7 @@ impl Tracker {
             self.last_clock = Some((time, clock));
         } else if self
             .last_clock
-            .is_some_and(|(last, _)| time - last <= 1.25 / FPS)
+            .is_some_and(|(last, _)| time - last <= 1.25 / self.fps)
         {
             let dropped: Vec<_> = self
                 .players
@@ -157,8 +167,10 @@ impl Tracker {
                 }
                 if player.alive {
                     player.evidence = if hp[slot] && border[slot] { 0.96 } else { 0.85 };
-                    if time >= player.next_name_check {
-                        player.name = self.roster.name(top, slot).or(player.name);
+                    if (player.name.is_none() || time >= player.next_name_check)
+                        && let Some(name) = self.roster.name(top, slot)
+                    {
+                        player.name = Some(name);
                         player.next_name_check = time + 1.5;
                     }
                 }
@@ -172,7 +184,7 @@ impl Tracker {
                 player.missing_since = Some(time);
                 continue;
             };
-            if time - missing < 0.80 / FPS {
+            if time - missing < self.confirm_sec {
                 continue;
             }
             let side = if slot < 5 { "left" } else { "right" };
@@ -185,12 +197,14 @@ impl Tracker {
             if let Some(name) = player.name {
                 event["victim"] = json!(name);
                 let key = (slot / 5, name);
-                let earliest = missing - 1.0 / FPS - 1e-6;
+                let earliest = missing - 1.0 / self.fps - 1e-6;
                 let verified = self
                     .highlighted
                     .get(&key)
                     .is_some_and(|&seen| seen >= earliest);
-                if let Some(killer) = self
+                if verified {
+                    event["killer"] = json!("The Subject");
+                } else if let Some((killer_side, killer)) = self
                     .feed
                     .rows
                     .get(&key)
@@ -199,11 +213,10 @@ impl Tracker {
                     })
                     .and_then(|row| row.killer)
                 {
-                    if !verified || killer == "The Subject" {
-                        event["killer"] = json!(killer);
+                    event["killer"] = json!(killer);
+                    if let Some(side) = killer_side {
+                        event["killer_side"] = json!(if side == 0 { "left" } else { "right" });
                     }
-                } else if verified {
-                    event["killer"] = json!("The Subject");
                 }
             }
             events.push((missing, event));
@@ -213,11 +226,32 @@ impl Tracker {
 }
 
 pub fn detect(path: &Path, start: f64, end: f64) -> Result<Vec<Value>, String> {
+    detect_with(
+        path,
+        start,
+        end,
+        &DetectorParams::default(),
+        &mut |_| {},
+        None,
+    )
+}
+
+pub fn detect_with(
+    path: &Path,
+    start: f64,
+    end: f64,
+    params: &DetectorParams,
+    progress: &mut dyn FnMut(ProgressStage),
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Value>, String> {
+    params.validate()?;
     if !start.is_finite() || !end.is_finite() || start < 0.0 || end <= start {
         return Err("HUD: нужны конечные границы 0 ≤ start < end".into());
     }
+    let fps = params.sample_fps;
+    let confirm_sec = params.confirm_sec;
     let sample_start = (start - 1.0).max(0.0);
-    let sample_end = end + 1.20;
+    let sample_end = end + confirm_sec + 0.80;
     let mut video = Video::open(path, 8).map_err(|e| e.to_string())?;
     let first = video
         .next_picture()
@@ -225,7 +259,7 @@ pub fn detect(path: &Path, start: f64, end: f64) -> Result<Vec<Value>, String> {
         .ok_or("Нет кадров видео")?;
     let origin = first.pts_ns();
     let target = origin
-        .checked_add((sample_start * 1e9) as i64)
+        .checked_add((sample_start * 1e9).round() as i64)
         .ok_or("HUD: неверное начало")?;
     let mut first = Some(first);
     if let Ok(Some((positioned, picture))) = Video::open_at_keyframe(path, 8, target) {
@@ -234,11 +268,15 @@ pub fn detect(path: &Path, start: f64, end: f64) -> Result<Vec<Value>, String> {
     }
     let mut next = sample_start;
     let mut next_calibration = sample_start;
-    let mut pending = Vec::new();
+    let max_pending = (CALIBRATION_BUFFER_SECONDS * fps).ceil() as usize + 2;
+    let mut pending = VecDeque::with_capacity(max_pending);
     let mut tracker: Option<Tracker> = None;
     let mut events = Vec::new();
     let mut rgb = Vec::new();
     loop {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Анализ HUD отменён".into());
+        }
         let picture = match first.take() {
             Some(picture) => picture,
             None => match video.next_picture().map_err(|e| e.to_string())? {
@@ -253,12 +291,17 @@ pub fn detect(path: &Path, start: f64, end: f64) -> Result<Vec<Value>, String> {
         if time + 1e-6 < next {
             continue;
         }
-        next = sample_start + (((time + 1e-6 - sample_start) * FPS).floor() + 1.0) / FPS;
-        render_rgb24(&picture, &mut rgb).map_err(|e| e.to_string())?;
+        next = sample_start + (((time + 1e-6 - sample_start) * fps).floor() + 1.0) / fps;
+        progress(ProgressStage::ScanningHud {
+            current_sec: time.clamp(start, end),
+            start_sec: start,
+            end_sec: end,
+        });
         let (width, full_height) = picture.dimensions();
         let height = full_height.div_ceil(4);
+        render_top_rgb24(&picture, height, &mut rgb).map_err(|e| e.to_string())?;
         let top = Top {
-            rgb: rgb[..width * height * 3].to_vec(),
+            rgb: rgb.clone(),
             width,
             height,
             full_height,
@@ -267,13 +310,16 @@ pub fn detect(path: &Path, start: f64, end: f64) -> Result<Vec<Value>, String> {
             tracker.observe(time, &top, &mut events);
             continue;
         }
-        pending.push((time, top));
+        if pending.len() >= max_pending {
+            pending.pop_front();
+        }
+        pending.push_back((time, top));
         if time >= next_calibration {
-            let top = &pending.last().unwrap().1;
+            let top = &pending.back().expect("just pushed").1;
             if let Some(layout) = calibrate(top) {
                 let mut roster = Roster::new(layout);
                 roster.observe(top);
-                let mut calibrated = Tracker::new(roster);
+                let mut calibrated = Tracker::new(roster, fps, confirm_sec);
                 for (time, top) in pending.drain(..) {
                     calibrated.observe(time, &top, &mut events);
                 }
@@ -282,12 +328,9 @@ pub fn detect(path: &Path, start: f64, end: f64) -> Result<Vec<Value>, String> {
             }
             next_calibration = time + 1.0;
         }
-        if time >= sample_start + CALIBRATION_SECONDS {
-            break;
-        }
     }
     if tracker.is_none() {
-        return Err("Не удалось найти две панели игроков HUD в первые 20 секунд".into());
+        return Err("Не удалось найти две панели игроков HUD в выбранном диапазоне".into());
     }
     events.sort_by(|a, b| a.0.total_cmp(&b.0));
     Ok(events

@@ -1,11 +1,9 @@
 use serde_json::{Map, Value, json};
 
+use crate::params::{ClipParams, FilterMode, FilterParams};
+
 const NANOS_PER_SECOND: i64 = 1_000_000_000;
-const PRE_ROLL: i64 = 10 * NANOS_PER_SECOND;
-const POST_ROLL: i64 = 2 * NANOS_PER_SECOND;
-const MERGE_GAP: i64 = 5 * NANOS_PER_SECOND;
-const MIN_WINDOW: i64 = PRE_ROLL + POST_ROLL;
-const MAX_WINDOW: i64 = 20 * NANOS_PER_SECOND;
+const MAX_PARAM_WINDOW: i64 = 3_600 * NANOS_PER_SECOND;
 
 struct Episode {
     first: Map<String, Value>,
@@ -16,19 +14,94 @@ struct Episode {
 }
 
 fn nanoseconds(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
+    }
     // Fixed-point times keep threshold comparisons exact and retain fractional selection bounds.
     let ticks = (seconds * NANOS_PER_SECOND as f64).round();
     // Keep headroom for subtraction and roll adjustments on validated timestamps.
-    (ticks.abs() < (i64::MAX / 2 - MAX_WINDOW) as f64).then_some(ticks as i64)
+    (ticks.abs() < (i64::MAX / 2 - MAX_PARAM_WINDOW) as f64).then_some(ticks as i64)
 }
 
-/// Group deaths selected for the given video range and compute their clip windows.
+/// Filter events by time bounds, confidence threshold, and participant role.
+pub fn filter_events(
+    events: Vec<Value>,
+    start: f64,
+    end: f64,
+    filter: &FilterParams,
+) -> Result<Vec<Value>, String> {
+    filter.validate()?;
+    let mut selected = Vec::new();
+    for (index, event) in events.into_iter().enumerate() {
+        let time = event
+            .get("t")
+            .and_then(Value::as_f64)
+            .ok_or_else(|| format!("У события смерти {} отсутствует числовое поле t", index + 1))?;
+        if !(start..=end).contains(&time) {
+            continue;
+        }
+        if filter.min_confidence > 0.0 {
+            let conf = event
+                .get("confidence")
+                .and_then(Value::as_f64)
+                .unwrap_or(1.0);
+            if conf < filter.min_confidence {
+                continue;
+            }
+        }
+        let victim = event.get("victim").and_then(Value::as_str);
+        let killer = event.get("killer").and_then(Value::as_str);
+        let slot = event
+            .get("victim_slot")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let matches = match filter.mode {
+            FilterMode::All => true,
+            FilterMode::OnlySubjectAny => {
+                victim == Some("The Subject") || killer == Some("The Subject")
+            }
+            FilterMode::OnlySubjectKills => killer == Some("The Subject"),
+            FilterMode::OnlySubjectDeaths => victim == Some("The Subject"),
+            FilterMode::VictimLeft => slot.starts_with("left_"),
+            FilterMode::VictimRight => slot.starts_with("right_"),
+        };
+        if matches {
+            selected.push(event);
+        }
+    }
+    Ok(selected)
+}
+
+/// Group deaths selected for the given video range using default clip parameters.
 pub fn plan(events: Vec<Value>, start: f64, end: f64) -> Result<Vec<Value>, String> {
-    let range_start = nanoseconds(start).ok_or("Некорректное начало выбранного диапазона")?;
-    let range_end = nanoseconds(end).ok_or("Некорректный конец выбранного диапазона")?;
-    if start > end {
+    plan_with(events, start, end, None, &ClipParams::default())
+}
+
+/// Group deaths into episodes and compute clip windows using custom `ClipParams`.
+pub fn plan_with(
+    events: Vec<Value>,
+    select_start: f64,
+    select_end: f64,
+    video_duration: Option<f64>,
+    params: &ClipParams,
+) -> Result<Vec<Value>, String> {
+    params.validate()?;
+    if !select_start.is_finite() || !select_end.is_finite() || select_start > select_end {
         return Err("Конец выбранного диапазона раньше начала".into());
     }
+    let (bound_start, bound_end) = if params.clamp_to_range {
+        (select_start, select_end)
+    } else {
+        (0.0, video_duration.unwrap_or(select_end).max(select_end))
+    };
+    let range_start = nanoseconds(bound_start).ok_or("Некорректное начало выбранного диапазона")?;
+    let range_end = nanoseconds(bound_end).ok_or("Некорректный конец выбранного диапазона")?;
+
+    let pre_roll = nanoseconds(params.pre_roll_sec).ok_or("Некорректный pre-roll")?;
+    let post_roll = nanoseconds(params.post_roll_sec).ok_or("Некорректный post-roll")?;
+    let merge_gap = nanoseconds(params.merge_gap_sec).ok_or("Некорректный merge-gap")?;
+    let min_window = nanoseconds(params.min_duration_sec).ok_or("Некорректная мин. длина")?;
+    let max_window = nanoseconds(params.max_duration_sec).ok_or("Некорректная макс. длина")?;
 
     let mut timed_events = Vec::with_capacity(events.len());
     for (index, value) in events.into_iter().enumerate() {
@@ -51,10 +124,14 @@ pub fn plan(events: Vec<Value>, start: f64, end: f64) -> Result<Vec<Value>, Stri
 
     let mut episodes: Vec<Episode> = Vec::new();
     for (time, event) in timed_events {
-        let right = range_end.min(time + POST_ROLL);
-        let current = episodes.last_mut().filter(|episode| {
-            time - episode.last_death <= MERGE_GAP && right - episode.left <= MAX_WINDOW
-        });
+        let right = range_end.min(time + post_roll);
+        let current = if params.merge_enabled {
+            episodes.last_mut().filter(|episode| {
+                time - episode.last_death <= merge_gap && right - episode.left <= max_window
+            })
+        } else {
+            None
+        };
         if let Some(episode) = current {
             episode
                 .first
@@ -70,7 +147,7 @@ pub fn plan(events: Vec<Value>, start: f64, end: f64) -> Result<Vec<Value>, Stri
             episodes.push(Episode {
                 first: event.clone(),
                 deaths: vec![Value::Object(event)],
-                left: range_start.max(time - PRE_ROLL),
+                left: range_start.max(time - pre_roll),
                 right,
                 last_death: time,
             });
@@ -80,10 +157,10 @@ pub fn plan(events: Vec<Value>, start: f64, end: f64) -> Result<Vec<Value>, Stri
     let mut result = Vec::with_capacity(episodes.len());
     for mut episode in episodes {
         let (mut left, mut right) = (episode.left, episode.right);
-        if right - left < MIN_WINDOW {
+        if right - left < min_window {
             // Borrow context from the other side when the selection bounds cut a window short.
-            right = range_end.min(left + MIN_WINDOW);
-            left = range_start.max(right - MIN_WINDOW);
+            right = range_end.min(left + min_window);
+            left = range_start.max(right - min_window);
         }
         episode
             .first
@@ -184,6 +261,69 @@ mod tests {
     #[test]
     fn rejects_a_non_numeric_timestamp() {
         assert!(plan(vec![json!({"t": "12"})], 0.0, 60.0).is_err());
+    }
+
+    #[test]
+    fn supports_custom_clip_params_and_disabled_merge() {
+        use crate::params::ClipParams;
+        let params = ClipParams {
+            pre_roll_sec: 4.0,
+            post_roll_sec: 3.0,
+            merge_enabled: false,
+            merge_gap_sec: 5.0,
+            min_duration_sec: 7.0,
+            max_duration_sec: 15.0,
+            clamp_to_range: true,
+        };
+        let episodes = super::plan_with(deaths(&[20.0, 22.0]), 0.0, 60.0, None, &params).unwrap();
+        assert_eq!(episodes.len(), 2);
+        assert_eq!(episodes[0]["window"], json!([16.0, 23.0]));
+        assert_eq!(episodes[1]["window"], json!([18.0, 25.0]));
+    }
+
+    #[test]
+    fn unclamped_window_can_borrow_from_full_video_duration() {
+        use crate::params::ClipParams;
+        let params = ClipParams {
+            clamp_to_range: false,
+            ..ClipParams::default()
+        };
+        let episodes = super::plan_with(deaths(&[25.0]), 20.0, 40.0, Some(100.0), &params).unwrap();
+        assert_eq!(episodes[0]["window"], json!([15.0, 27.0]));
+    }
+
+    #[test]
+    fn filters_events_by_role_and_confidence() {
+        use crate::params::{FilterMode, FilterParams};
+        let events = vec![
+            json!({"t": 10.0, "victim": "Blue", "killer": "The Subject", "victim_slot": "left_1", "confidence": 0.96}),
+            json!({"t": 20.0, "victim": "The Subject", "killer": "Yellow", "victim_slot": "right_2", "confidence": 0.70}),
+            json!({"t": 30.0, "victim": "Orange", "killer": "Green", "victim_slot": "right_3", "confidence": 0.90}),
+        ];
+        let kills = super::filter_events(
+            events.clone(),
+            0.0,
+            60.0,
+            &FilterParams {
+                mode: FilterMode::OnlySubjectKills,
+                min_confidence: 0.8,
+            },
+        )
+        .unwrap();
+        assert_eq!(kills.len(), 1);
+        assert_eq!(kills[0]["t"], json!(10.0));
+
+        let subject_any = super::filter_events(
+            events,
+            0.0,
+            60.0,
+            &FilterParams {
+                mode: FilterMode::OnlySubjectAny,
+                min_confidence: 0.6,
+            },
+        )
+        .unwrap();
+        assert_eq!(subject_any.len(), 2);
     }
 }
 

@@ -73,7 +73,7 @@ impl Decoder {
         };
         settings.n_threads = threads;
         settings.all_layers = 0;
-        settings.frame_size_limit = 4096 * 2304;
+        settings.frame_size_limit = 8192 * 4320;
         let mut decoder = Self(None);
         // SAFETY: Both arguments point to initialized, writable local values.
         let status = unsafe {

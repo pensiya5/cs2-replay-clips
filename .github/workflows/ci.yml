@@ -1,4 +1,4 @@
-name: Windows build and tests
+name: Cross-platform build and tests
 
 on:
   push:
@@ -9,16 +9,26 @@ permissions:
 
 jobs:
   test:
-    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
       - name: Update Rust
         run: rustup update stable
-      - name: Build without NASM
-        run: cargo +stable build --locked --release --no-default-features
-      - name: Run tests
-        run: cargo +stable test --locked --release --no-default-features
-      - name: Check command-line entry point
-        run: .\target\release\cs2-replay-clips.exe --help
+      - name: Build CLI + GUI + Built-in encoder (without NASM)
+        run: cargo +stable build --locked --release --no-default-features --features gui,builtin-encoder
+      - name: Run tests (without NASM)
+        run: cargo +stable test --locked --release --no-default-features --features gui,builtin-encoder
+      - name: Check CLI entry point
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            .\target\release\cs2-replay-clips.exe --help
+          else
+            ./target/release/cs2-replay-clips --help
+          fi
+        shell: bash
