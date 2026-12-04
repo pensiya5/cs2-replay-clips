@@ -1,6 +1,6 @@
 [package]
 name = "cs2-replay-clips"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 description = "Extract CS2 death episodes from AV1 WebM replays and export them to MP4 on Windows, Linux, and macOS"
