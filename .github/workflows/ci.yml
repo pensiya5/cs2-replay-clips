@@ -27,7 +27,7 @@ jobs:
       - name: Check CLI entry point
         run: |
           if [ "${{ runner.os }}" = "Windows" ]; then
-            .\target\release\cs2-replay-clips.exe --help
+            ./target/release/cs2-replay-clips.exe --help
           else
             ./target/release/cs2-replay-clips --help
           fi
