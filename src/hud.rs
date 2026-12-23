@@ -22,14 +22,14 @@ const CALIBRATION_BUFFER_SECONDS: f64 = 20.0;
 
 type Pixel = [i16; 3];
 
-struct Top {
-    rgb: Vec<u8>,
+struct Top<'a> {
+    rgb: &'a [u8],
     width: usize,
     height: usize,
     full_height: usize,
 }
 
-impl Top {
+impl Top<'_> {
     fn pixel(&self, y: isize, x: isize) -> Pixel {
         let y = y.clamp(0, self.height as isize - 1) as usize;
         let x = x.clamp(0, self.width as isize - 1) as usize;
@@ -107,7 +107,7 @@ impl Tracker {
         self.feed.rows.clear();
     }
 
-    fn observe(&mut self, time: f64, top: &Top, events: &mut Vec<(f64, Value)>) {
+    fn observe(&mut self, time: f64, top: &Top<'_>, events: &mut Vec<(f64, Value)>) {
         let (hp, border) = self.roster.observe(top);
         let visible: [bool; 10] = std::array::from_fn(|i| hp[i] || border[i]);
         if !visible.into_iter().any(|v| v) {
@@ -180,9 +180,16 @@ impl Tracker {
             if !player.alive {
                 continue;
             }
-            let Some(missing) = player.missing_since else {
-                player.missing_since = Some(time);
-                continue;
+            let missing = match player.missing_since {
+                Some(missing) => missing,
+                None => {
+                    if self.confirm_sec <= 0.0 {
+                        time
+                    } else {
+                        player.missing_since = Some(time);
+                        continue;
+                    }
+                }
             };
             if time - missing < self.confirm_sec {
                 continue;
@@ -250,8 +257,9 @@ pub fn detect_with(
     }
     let fps = params.sample_fps;
     let confirm_sec = params.confirm_sec;
-    let sample_start = (start - 1.0).max(0.0);
-    let sample_end = end + confirm_sec + 0.80;
+    let sample_step = 1.0 / fps;
+    let sample_start = (start - (2.0 * sample_step).max(1.0)).max(0.0);
+    let sample_end = end + confirm_sec + (2.0 * sample_step).max(0.80);
     let mut video = Video::open(path, 8).map_err(|e| e.to_string())?;
     let first = video
         .next_picture()
@@ -269,7 +277,15 @@ pub fn detect_with(
     let mut next = sample_start;
     let mut next_calibration = sample_start;
     let max_pending = (CALIBRATION_BUFFER_SECONDS * fps).ceil() as usize + 2;
-    let mut pending = VecDeque::with_capacity(max_pending);
+    struct PendingFrame {
+        time: f64,
+        rgb: Vec<u8>,
+        width: usize,
+        height: usize,
+        full_height: usize,
+    }
+
+    let mut pending: VecDeque<PendingFrame> = VecDeque::with_capacity(max_pending);
     let mut tracker: Option<Tracker> = None;
     let mut events = Vec::new();
     let mut rgb = Vec::new();
@@ -300,28 +316,46 @@ pub fn detect_with(
         let (width, full_height) = picture.dimensions();
         let height = full_height.div_ceil(4);
         render_top_rgb24(&picture, height, &mut rgb).map_err(|e| e.to_string())?;
-        let top = Top {
-            rgb: rgb.clone(),
-            width,
-            height,
-            full_height,
-        };
         if let Some(tracker) = &mut tracker {
+            let top = Top {
+                rgb: &rgb,
+                width,
+                height,
+                full_height,
+            };
             tracker.observe(time, &top, &mut events);
             continue;
         }
         if pending.len() >= max_pending {
             pending.pop_front();
         }
-        pending.push_back((time, top));
+        pending.push_back(PendingFrame {
+            time,
+            rgb: rgb.clone(),
+            width,
+            height,
+            full_height,
+        });
         if time >= next_calibration {
-            let top = &pending.back().expect("just pushed").1;
-            if let Some(layout) = calibrate(top) {
+            let latest = pending.back().expect("just pushed");
+            let latest_top = Top {
+                rgb: &latest.rgb,
+                width: latest.width,
+                height: latest.height,
+                full_height: latest.full_height,
+            };
+            if let Some(layout) = calibrate(&latest_top) {
                 let mut roster = Roster::new(layout);
-                roster.observe(top);
+                roster.observe(&latest_top);
                 let mut calibrated = Tracker::new(roster, fps, confirm_sec);
-                for (time, top) in pending.drain(..) {
-                    calibrated.observe(time, &top, &mut events);
+                for frame in pending.drain(..) {
+                    let top = Top {
+                        rgb: &frame.rgb,
+                        width: frame.width,
+                        height: frame.height,
+                        full_height: frame.full_height,
+                    };
+                    calibrated.observe(frame.time, &top, &mut events);
                 }
                 tracker = Some(calibrated);
                 continue;

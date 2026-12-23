@@ -100,9 +100,15 @@ impl MediaFoundationSink {
         // SAFETY: The URL buffer is NUL-terminated and lives through this call.
         // COM and Media Foundation have been initialized for this thread.
         let writer = unsafe {
+            let mut attrs: Option<IMFAttributes> = None;
+            mf("MFCreateAttributes", MFCreateAttributes(&mut attrs, 2))?;
+            if let Some(attrs) = &attrs {
+                let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+                let _ = attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1);
+            }
             mf(
                 "MFCreateSinkWriterFromURL",
-                MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, None),
+                MFCreateSinkWriterFromURL(PCWSTR(wide.as_ptr()), None, attrs.as_ref()),
             )?
         };
         let video_stream = configure_video(&writer, config)?;

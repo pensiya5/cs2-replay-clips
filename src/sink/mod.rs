@@ -102,8 +102,19 @@ impl ResolvedBackend {
 
 pub fn resolve_backend(params: &ExportParams) -> Result<ResolvedBackend, String> {
     match params.encoder {
-        #[cfg(windows)]
-        EncoderBackendChoice::MediaFoundation => Ok(ResolvedBackend::MediaFoundation),
+        EncoderBackendChoice::MediaFoundation => {
+            #[cfg(windows)]
+            {
+                Ok(ResolvedBackend::MediaFoundation)
+            }
+            #[cfg(not(windows))]
+            {
+                Err(
+                    "Windows Media Foundation доступен только на Windows (выберите auto, ffmpeg или builtin)"
+                        .into(),
+                )
+            }
+        }
         EncoderBackendChoice::Ffmpeg => {
             if detect_ffmpeg(params.ffmpeg_path.as_deref()).is_some() {
                 Ok(ResolvedBackend::Ffmpeg)

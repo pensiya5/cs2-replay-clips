@@ -53,12 +53,19 @@ cs2-replay-clips --video FILE.webm --save-dir DIR [OPTIONS]
   -h, --help                Показать справку
   -V, --version             Показать версию";
 
+#[derive(Debug, Default)]
+pub struct GuiLaunchOptions {
+    pub video: Option<PathBuf>,
+    pub save_dir: Option<PathBuf>,
+    pub events: Option<PathBuf>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub settings: Option<AppSettings>,
+}
+
 pub enum CliAction {
     Exit,
-    LaunchGui {
-        video: Option<PathBuf>,
-        save_dir: Option<PathBuf>,
-    },
+    LaunchGui(Box<GuiLaunchOptions>),
 }
 
 #[derive(Debug)]
@@ -70,8 +77,10 @@ struct ParsedArgs {
     output: Option<PathBuf>,
     events_path: Option<PathBuf>,
     start: f64,
+    start_explicit: bool,
     end: Option<f64>,
     settings: AppSettings,
+    settings_modified: bool,
 }
 
 fn parse_args(args: impl Iterator<Item = OsString>) -> Result<ParsedArgs, String> {
@@ -79,17 +88,30 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<ParsedArgs, String
     let mut output: Option<PathBuf> = None;
     let mut events_path: Option<PathBuf> = None;
     let mut start = 0.0_f64;
+    let mut start_explicit = false;
     let mut end: Option<f64> = None;
     let mut launch_gui = false;
     let mut settings = AppSettings::default();
+    let mut settings_modified = false;
 
     let mut args = args.peekable();
-    while let Some(flag) = args.next() {
-        let Some(flag_str) = flag.to_str() else {
-            return Err(format!("Неизвестный параметр {}", flag.to_string_lossy()));
+    while let Some(arg) = args.next() {
+        let Some(arg_str) = arg.to_str() else {
+            return Err(format!("Неизвестный параметр {}", arg.to_string_lossy()));
+        };
+        let (flag_str, inline_value) = if arg_str.starts_with("--") {
+            match arg_str.split_once('=') {
+                Some((flag, val)) => (flag, Some(OsString::from(val))),
+                None => (arg_str, None),
+            }
+        } else {
+            (arg_str, None)
         };
         match flag_str {
             "--help" | "-h" => {
+                if inline_value.is_some() {
+                    return Err(format!("Параметр {flag_str} не принимает значение"));
+                }
                 return Ok(ParsedArgs {
                     help: true,
                     version: false,
@@ -98,11 +120,16 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<ParsedArgs, String
                     output: None,
                     events_path: None,
                     start: 0.0,
+                    start_explicit: false,
                     end: None,
                     settings,
+                    settings_modified: false,
                 });
             }
             "--version" | "-V" => {
+                if inline_value.is_some() {
+                    return Err(format!("Параметр {flag_str} не принимает значение"));
+                }
                 return Ok(ParsedArgs {
                     help: false,
                     version: true,
@@ -111,36 +138,45 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<ParsedArgs, String
                     output: None,
                     events_path: None,
                     start: 0.0,
+                    start_explicit: false,
                     end: None,
                     settings,
+                    settings_modified: false,
                 });
             }
-            "--gui" => {
-                launch_gui = true;
-                continue;
-            }
-            "--no-merge" => {
-                settings.clip.merge_enabled = false;
-                continue;
-            }
-            "--no-clamp" => {
-                settings.clip.clamp_to_range = false;
-                continue;
-            }
-            "--no-audio" => {
-                settings.export.include_audio = false;
-                continue;
-            }
-            "--overwrite" => {
-                settings.export.conflict_policy = ConflictPolicy::Overwrite;
-                continue;
-            }
-            "--skip-existing" => {
-                settings.export.conflict_policy = ConflictPolicy::Skip;
-                continue;
-            }
-            "--no-manifest" => {
-                settings.export.write_manifest = false;
+            "--gui" | "--no-merge" | "--no-clamp" | "--no-audio" | "--overwrite"
+            | "--skip-existing" | "--no-manifest" => {
+                if inline_value.is_some() {
+                    return Err(format!("Параметр {flag_str} не принимает значение"));
+                }
+                match flag_str {
+                    "--gui" => launch_gui = true,
+                    "--no-merge" => {
+                        settings.clip.merge_enabled = false;
+                        settings_modified = true;
+                    }
+                    "--no-clamp" => {
+                        settings.clip.clamp_to_range = false;
+                        settings_modified = true;
+                    }
+                    "--no-audio" => {
+                        settings.export.include_audio = false;
+                        settings_modified = true;
+                    }
+                    "--overwrite" => {
+                        settings.export.conflict_policy = ConflictPolicy::Overwrite;
+                        settings_modified = true;
+                    }
+                    "--skip-existing" => {
+                        settings.export.conflict_policy = ConflictPolicy::Skip;
+                        settings_modified = true;
+                    }
+                    "--no-manifest" => {
+                        settings.export.write_manifest = false;
+                        settings_modified = true;
+                    }
+                    _ => unreachable!(),
+                }
                 continue;
             }
             "--video" | "--save-dir" | "--events" | "--start" | "--end" | "--pre-roll"
@@ -151,41 +187,99 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<ParsedArgs, String
             _ => return Err(format!("Неизвестный параметр {flag_str}")),
         }
 
-        let value = args
-            .next()
-            .ok_or_else(|| format!("Для {flag_str} нужно значение"))?;
+        let value = match inline_value {
+            Some(val) => val,
+            None => args
+                .next()
+                .filter(|v| {
+                    !v.to_str()
+                        .is_some_and(|s| s.starts_with("--") || matches!(s, "-h" | "-V"))
+                })
+                .ok_or_else(|| format!("Для {flag_str} нужно значение"))?,
+        };
+        if value.is_empty() {
+            return Err(format!("Для {flag_str} нужно значение"));
+        }
         match flag_str {
             "--video" => path = Some(PathBuf::from(value)),
             "--save-dir" => output = Some(PathBuf::from(value)),
             "--events" => events_path = Some(PathBuf::from(value)),
-            "--start" => start = parse_f64(&value, flag_str)?,
+            "--start" => {
+                start = parse_f64(&value, flag_str)?;
+                start_explicit = true;
+            }
             "--end" => end = Some(parse_f64(&value, flag_str)?),
-            "--pre-roll" => settings.clip.pre_roll_sec = parse_f64(&value, flag_str)?,
-            "--post-roll" => settings.clip.post_roll_sec = parse_f64(&value, flag_str)?,
+            "--pre-roll" => {
+                settings.clip.pre_roll_sec = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--post-roll" => {
+                settings.clip.post_roll_sec = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
             "--merge-gap" => {
                 settings.clip.merge_enabled = true;
                 settings.clip.merge_gap_sec = parse_f64(&value, flag_str)?;
+                settings_modified = true;
             }
-            "--min-duration" => settings.clip.min_duration_sec = parse_f64(&value, flag_str)?,
-            "--max-duration" => settings.clip.max_duration_sec = parse_f64(&value, flag_str)?,
-            "--sample-fps" => settings.detector.sample_fps = parse_f64(&value, flag_str)?,
-            "--confirm-sec" => settings.detector.confirm_sec = parse_f64(&value, flag_str)?,
-            "--filter" => settings.filter.mode = parse_filter(&value)?,
-            "--min-confidence" => settings.filter.min_confidence = parse_f64(&value, flag_str)?,
-            "--encoder" => settings.export.encoder = parse_encoder(&value)?,
-            "--ffmpeg" => settings.export.ffmpeg_path = Some(PathBuf::from(value)),
-            "--profile" => settings.export.h264_profile = parse_profile(&value)?,
+            "--min-duration" => {
+                settings.clip.min_duration_sec = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--max-duration" => {
+                settings.clip.max_duration_sec = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--sample-fps" => {
+                settings.detector.sample_fps = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--confirm-sec" => {
+                settings.detector.confirm_sec = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--filter" => {
+                settings.filter.mode = parse_filter(&value)?;
+                settings_modified = true;
+            }
+            "--min-confidence" => {
+                settings.filter.min_confidence = parse_f64(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--encoder" => {
+                settings.export.encoder = parse_encoder(&value)?;
+                settings_modified = true;
+            }
+            "--ffmpeg" => {
+                settings.export.ffmpeg_path = Some(PathBuf::from(value));
+                settings_modified = true;
+            }
+            "--profile" => {
+                settings.export.h264_profile = parse_profile(&value)?;
+                settings_modified = true;
+            }
             "--video-bitrate" => {
                 settings.export.video_bitrate_kbps = Some(parse_u32(&value, flag_str)?);
+                settings_modified = true;
             }
-            "--fps" => settings.export.target_fps = Some(parse_u32(&value, flag_str)?),
-            "--audio-bitrate" => settings.export.audio_bitrate_kbps = parse_u32(&value, flag_str)?,
-            "--audio-track" => settings.export.audio_track = parse_u32(&value, flag_str)? as usize,
+            "--fps" => {
+                settings.export.target_fps = Some(parse_u32(&value, flag_str)?);
+                settings_modified = true;
+            }
+            "--audio-bitrate" => {
+                settings.export.audio_bitrate_kbps = parse_u32(&value, flag_str)?;
+                settings_modified = true;
+            }
+            "--audio-track" => {
+                settings.export.audio_track = parse_u32(&value, flag_str)? as usize;
+                settings_modified = true;
+            }
             "--template" => {
                 settings.export.filename_template = value
                     .to_str()
                     .ok_or("Некорректный шаблон имени")?
                     .to_string();
+                settings_modified = true;
             }
             _ => return Err(format!("Неизвестный параметр {flag_str}")),
         }
@@ -199,9 +293,19 @@ fn parse_args(args: impl Iterator<Item = OsString>) -> Result<ParsedArgs, String
         output,
         events_path,
         start,
+        start_explicit,
         end,
         settings,
+        settings_modified,
     })
+}
+
+fn print_progress_line(line: &str, last_len: &mut usize) {
+    let char_len = line.chars().count();
+    let pad = last_len.saturating_sub(char_len);
+    print!("\r{line}{}", " ".repeat(pad));
+    let _ = io::stdout().flush();
+    *last_len = char_len;
 }
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
@@ -215,10 +319,17 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
         return Ok(CliAction::Exit);
     }
     if parsed.launch_gui {
-        return Ok(CliAction::LaunchGui {
+        if parsed.settings_modified {
+            parsed.settings.validate()?;
+        }
+        return Ok(CliAction::LaunchGui(Box::new(GuiLaunchOptions {
             video: parsed.path,
             save_dir: parsed.output,
-        });
+            events: parsed.events_path,
+            start: parsed.start_explicit.then_some(parsed.start),
+            end: parsed.end,
+            settings: parsed.settings_modified.then_some(parsed.settings),
+        })));
     }
 
     parsed.settings.validate()?;
@@ -240,6 +351,7 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
     } else {
         println!("Ищу смерти по HUD…");
         let mut last_pct = usize::MAX;
+        let mut last_len = 0usize;
         let result = pipeline::detect_events(
             &path,
             start,
@@ -257,17 +369,19 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
                         (((current_sec - start_sec) / span) * 100.0).clamp(0.0, 100.0) as usize;
                     if pct / 10 != last_pct / 10 {
                         last_pct = pct;
-                        print!("\rСканирование HUD: {pct}%   ");
-                        let _ = io::stdout().flush();
+                        print_progress_line(&format!("Сканирование HUD: {pct}%"), &mut last_len);
                     }
                 }
             },
             None,
-        )?;
-        if last_pct != usize::MAX {
-            println!("\rСканирование HUD: 100%   ");
+        );
+        if last_len > 0 {
+            if result.is_ok() {
+                print_progress_line("Сканирование HUD: 100%", &mut last_len);
+            }
+            println!();
         }
-        result
+        result?
     };
 
     let (count, mut episodes) = pipeline::plan_episodes(
@@ -279,37 +393,50 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<CliAction, String> {
         &parsed.settings.filter,
     )?;
 
-    let summary = pipeline::export_episodes(
+    let mut export_line_len = 0usize;
+    let export_result = pipeline::export_episodes(
         &path,
         &metadata,
         &output,
         &mut episodes,
         &parsed.settings.export,
-        &mut |stage| {
-            if let ProgressStage::ExportingClip {
+        &mut |stage| match stage {
+            ProgressStage::LoadingAudio {
+                completed_clips,
+                total_clips,
+            } => {
+                print_progress_line(
+                    &format!("Декодирование аудио: {completed_clips}/{total_clips}"),
+                    &mut export_line_len,
+                );
+            }
+            ProgressStage::ExportingClip {
                 clip_index,
                 total_clips,
                 clip_progress,
                 file_name,
-            } = stage
-            {
+            } => {
                 let pct = (clip_progress * 100.0).round() as u32;
-                print!(
-                    "\rЭкспорт [{}/{}] {}: {}%   ",
-                    clip_index + 1,
-                    total_clips,
-                    file_name,
-                    pct
+                print_progress_line(
+                    &format!(
+                        "Экспорт [{}/{}] {}: {}%",
+                        clip_index + 1,
+                        total_clips,
+                        file_name,
+                        pct
+                    ),
+                    &mut export_line_len,
                 );
-                let _ = io::stdout().flush();
             }
+            ProgressStage::ScanningHud { .. } => {}
         },
         None,
-    )?;
-
-    if !summary.clip_paths.is_empty() {
+    );
+    if export_line_len > 0 {
         println!();
     }
+    let summary = export_result?;
+
     for path in &summary.clip_paths {
         println!("{}", path.display());
     }
@@ -358,7 +485,6 @@ fn parse_filter(value: &OsString) -> Result<FilterMode, String> {
 fn parse_encoder(value: &OsString) -> Result<EncoderBackendChoice, String> {
     match value.to_str() {
         Some("auto") => Ok(EncoderBackendChoice::Auto),
-        #[cfg(windows)]
         Some("mf") | Some("media-foundation") => Ok(EncoderBackendChoice::MediaFoundation),
         Some("ffmpeg") => Ok(EncoderBackendChoice::Ffmpeg),
         Some("builtin") => Ok(EncoderBackendChoice::BuiltIn),
@@ -450,6 +576,18 @@ mod tests {
     }
 
     #[test]
+    fn missing_values_do_not_consume_flags() {
+        for args in [
+            &["--video", "--gui"][..],
+            &["--save-dir", "--overwrite"],
+            &["--events="],
+        ] {
+            assert!(parse_args(os_args(args)).is_err());
+        }
+        assert!(parse_args(os_args(&["--video=--demo.webm"])).is_ok());
+    }
+
+    #[test]
     fn parses_help_and_gui_flags() {
         let help = parse_args(os_args(&["--help"])).unwrap();
         assert!(help.help);
@@ -457,8 +595,43 @@ mod tests {
         let gui = parse_args(os_args(&["--gui", "--video", "a.webm"])).unwrap();
         assert!(gui.launch_gui);
         assert_eq!(gui.path, Some(PathBuf::from("a.webm")));
+        assert!(!gui.settings_modified);
 
         assert!(parse_args(os_args(&["--video"])).is_err());
         assert!(parse_args(os_args(&["--unknown"])).is_err());
+    }
+
+    #[test]
+    fn parses_equals_syntax_and_forwards_gui_options() {
+        let parsed = parse_args(os_args(&[
+            "--gui",
+            "--video=match.webm",
+            "--save-dir=out",
+            "--events=ev.json",
+            "--start=12.5",
+            "--end=45.0",
+            "--pre-roll=5.5",
+            "--post-roll=1.5",
+            "--min-duration=7",
+            "--max-duration=15",
+            "--encoder=mf",
+        ]))
+        .unwrap();
+        assert!(parsed.launch_gui);
+        assert_eq!(parsed.path, Some(PathBuf::from("match.webm")));
+        assert_eq!(parsed.output, Some(PathBuf::from("out")));
+        assert_eq!(parsed.events_path, Some(PathBuf::from("ev.json")));
+        assert!(parsed.start_explicit);
+        assert_eq!(parsed.start, 12.5);
+        assert_eq!(parsed.end, Some(45.0));
+        assert!(parsed.settings_modified);
+        assert_eq!(parsed.settings.clip.pre_roll_sec, 5.5);
+        assert_eq!(
+            parsed.settings.export.encoder,
+            EncoderBackendChoice::MediaFoundation
+        );
+
+        assert!(parse_args(os_args(&["--no-audio=true"])).is_err());
+        assert!(parse_args(os_args(&["--gui=1"])).is_err());
     }
 }

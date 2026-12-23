@@ -77,7 +77,7 @@ fn fit(xs: &[isize], height: f64, width: f64) -> Option<Grid> {
     best.filter(|grid| grid.matched >= 4)
 }
 
-pub(super) fn calibrate(top: &Top) -> Option<Layout> {
+pub(super) fn calibrate(top: &Top<'_>) -> Option<Layout> {
     let height = top.full_height as f64;
     let width = top.width as f64;
     let y_start = (height * 0.024) as isize;
@@ -218,7 +218,7 @@ impl Roster {
         self.layout.pitch
     }
 
-    pub(super) fn observe(&mut self, top: &Top) -> ([bool; 10], [bool; 10]) {
+    pub(super) fn observe(&mut self, top: &Top<'_>) -> ([bool; 10], [bool; 10]) {
         let mut hp = [false; 10];
         let mut outlines = [[None; 6]; 10];
         for (slot, left) in self.layout.x.iter().enumerate() {
@@ -262,7 +262,7 @@ impl Roster {
         (hp, border)
     }
 
-    pub(super) fn clock(&self, top: &Top) -> Option<i32> {
+    pub(super) fn clock(&self, top: &Top<'_>) -> Option<i32> {
         if self.clock_y[0] < 0 {
             return None;
         }
@@ -325,7 +325,7 @@ impl Roster {
         (digits[1] < 6).then_some(digits[0] * 60 + digits[1] * 10 + digits[2])
     }
 
-    pub(super) fn name(&self, top: &Top, slot: usize) -> Option<&'static str> {
+    pub(super) fn name(&self, top: &Top<'_>, slot: usize) -> Option<&'static str> {
         let left = self.layout.x[slot];
         let patch = self.name_y.map(|y| {
             let levels = self

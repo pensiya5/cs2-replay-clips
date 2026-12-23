@@ -30,6 +30,13 @@ pub fn probe_video(path: &Path) -> Result<VideoMetadata, String> {
     webm::probe_metadata(path)
 }
 
+pub fn probe_video_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> Result<VideoMetadata, String> {
+    webm::probe_metadata_cancellable(path, cancel)
+}
+
 pub fn load_events_file(path: &Path) -> Result<Vec<Value>, String> {
     let reader = BufReader::new(File::open(path).map_err(|e| format!("{}: {e}", path.display()))?);
     let events: Vec<Value> =
@@ -91,6 +98,7 @@ pub fn export_episodes(
     cancel: Option<&AtomicBool>,
 ) -> Result<ExportedManifest, String> {
     params.validate()?;
+    check_cancelled(cancel)?;
     if !metadata.width.is_multiple_of(2) || !metadata.height.is_multiple_of(2) {
         return Err(format!(
             "Размеры видео {}x{} должны быть чётными для кодирования H.264",
@@ -141,7 +149,7 @@ pub fn export_episodes(
         );
         match resolution {
             TargetResolution::Write(path) => {
-                reserved.insert(path.clone());
+                reserved.insert(reserve_key(&path));
                 jobs.push(PlannedJob {
                     episode_index,
                     left_ns,
@@ -176,11 +184,17 @@ pub fn export_episodes(
             completed_clips: 0,
             total_clips: windows_to_export.len(),
         });
-        export_audio::load_batch(
+        export_audio::load_batch_with_progress(
             video_path,
             metadata.origin_ns,
             params.audio_track,
             &windows_to_export,
+            &mut |completed_clips, total_clips| {
+                progress(ProgressStage::LoadingAudio {
+                    completed_clips,
+                    total_clips,
+                });
+            },
             cancel,
         )?
     } else {
@@ -194,9 +208,7 @@ pub fn export_episodes(
     let mut export_idx = 0usize;
 
     for job in jobs {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err("Экспорт отменён".into());
-        }
+        check_cancelled(cancel)?;
         if let Some(skip_path) = job.skip_path {
             if let Some(name) = skip_path.file_name() {
                 episodes[job.episode_index]["file"] = json!(name.to_string_lossy());
@@ -215,6 +227,7 @@ pub fn export_episodes(
             TempPath::try_from_path(staging.path().join("clip.mp4")).map_err(|e| e.to_string())?;
         export_window(
             video_path,
+            metadata.origin_ns,
             &temp,
             job.left_ns,
             job.right_ns,
@@ -231,7 +244,13 @@ pub fn export_episodes(
             },
             cancel,
         )?;
-        let exported = publish_path(temp, &target_path, params.conflict_policy)?;
+        check_cancelled(cancel)?;
+        let Some(exported) = publish_path(temp, &target_path, params.conflict_policy)? else {
+            episodes[job.episode_index]["file"] = json!(file_name);
+            skipped_paths.push(target_path);
+            export_idx += 1;
+            continue;
+        };
         episodes[job.episode_index]["file"] = json!(
             exported
                 .file_name()
@@ -243,24 +262,33 @@ pub fn export_episodes(
     }
 
     let manifest_path = if params.write_manifest {
-        let mut manifest = tempfile::Builder::new()
-            .prefix(".cs2clips-")
-            .tempfile_in(save_dir)
+        let existing_manifest = save_dir.join("episodes.json");
+        if matches!(params.conflict_policy, ConflictPolicy::Skip)
+            && clip_paths.is_empty()
+            && !skipped_paths.is_empty()
+            && existing_manifest.exists()
+        {
+            Some(existing_manifest)
+        } else {
+            let mut manifest = tempfile::Builder::new()
+                .prefix(".cs2clips-")
+                .tempfile_in(save_dir)
+                .map_err(|e| e.to_string())?;
+            serde_json::to_writer_pretty(
+                &mut manifest,
+                &json!({
+                    "video": video_path,
+                    "episodes": episodes,
+                }),
+            )
             .map_err(|e| e.to_string())?;
-        serde_json::to_writer_pretty(
-            &mut manifest,
-            &json!({
-                "video": video_path,
-                "episodes": episodes,
-            }),
-        )
-        .map_err(|e| e.to_string())?;
-        manifest.flush().map_err(|e| e.to_string())?;
-        Some(publish_manifest(
-            manifest.into_temp_path(),
-            save_dir,
-            params.conflict_policy,
-        )?)
+            manifest.flush().map_err(|e| e.to_string())?;
+            Some(publish_manifest(
+                manifest.into_temp_path(),
+                save_dir,
+                params.conflict_policy,
+            )?)
+        }
     } else {
         None
     };
@@ -284,6 +312,36 @@ enum TargetResolution {
     Skip(PathBuf),
 }
 
+fn is_windows_reserved_name(name: &str) -> bool {
+    let base = name.split('.').next().unwrap_or(name);
+    let upper = base.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn sanitize_filename_component(raw: &str) -> String {
     let cleaned: String = raw
         .chars()
@@ -296,9 +354,22 @@ fn sanitize_filename_component(raw: &str) -> String {
     let trimmed = cleaned.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if trimmed.is_empty() {
         "clip".into()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("_{trimmed}")
     } else {
         trimmed.into()
     }
+}
+
+fn strip_mp4_extension(name: &str) -> &str {
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if ext.eq_ignore_ascii_case("mp4") => stem,
+        _ => name,
+    }
+}
+
+fn reserve_key(path: &Path) -> String {
+    path.to_string_lossy().to_lowercase()
 }
 
 fn format_template(template: &str, video_stem: &str, episode: &Value, index: usize) -> String {
@@ -307,10 +378,10 @@ fn format_template(template: &str, video_stem: &str, episode: &Value, index: usi
         .get("victim")
         .and_then(Value::as_str)
         .unwrap_or("unknown");
-    let killer = episode
-        .get("killer")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown");
+    let killer = match episode.get("killer").and_then(Value::as_str) {
+        Some("не определён") | None => "unknown",
+        Some(other) => other,
+    };
     let padded = format!("{index:03}");
     let raw_idx = index.to_string();
     let time_tag = format!("{:.1}s", t);
@@ -322,12 +393,16 @@ fn format_template(template: &str, video_stem: &str, episode: &Value, index: usi
         .replace("{t}", &time_tag)
         .replace("{victim}", &sanitize_filename_component(victim))
         .replace("{killer}", &sanitize_filename_component(killer));
-    let stem = sanitize_filename_component(&rendered);
-    if stem.to_ascii_lowercase().ends_with(".mp4") {
-        stem
+    let sanitized = sanitize_filename_component(&rendered);
+    let stem = strip_mp4_extension(&sanitized);
+    let stem = if stem.is_empty() {
+        "clip".to_string()
+    } else if is_windows_reserved_name(stem) {
+        format!("_{stem}")
     } else {
-        format!("{stem}.mp4")
-    }
+        stem.to_string()
+    };
+    format!("{stem}.mp4")
 }
 
 fn resolve_output_target(
@@ -337,40 +412,73 @@ fn resolve_output_target(
     video_stem: &str,
     episode: &Value,
     seq: &mut usize,
-    reserved: &std::collections::HashSet<PathBuf>,
+    reserved: &std::collections::HashSet<String>,
 ) -> TargetResolution {
+    let has_counter = template.contains("{n}") || template.contains("{n:03}");
     match policy {
         ConflictPolicy::Overwrite => {
-            let name = format_template(template, video_stem, episode, *seq);
-            *seq += 1;
-            TargetResolution::Write(output_dir.join(name))
+            if has_counter {
+                loop {
+                    let name = format_template(template, video_stem, episode, *seq);
+                    *seq += 1;
+                    let candidate = output_dir.join(name);
+                    if !reserved.contains(&reserve_key(&candidate)) {
+                        return TargetResolution::Write(candidate);
+                    }
+                }
+            } else {
+                let base = format_template(template, video_stem, episode, *seq);
+                *seq += 1;
+                let base_path = output_dir.join(&base);
+                if !reserved.contains(&reserve_key(&base_path)) {
+                    return TargetResolution::Write(base_path);
+                }
+                let stem = strip_mp4_extension(&base);
+                let mut suffix = 2usize;
+                loop {
+                    let candidate = output_dir.join(format!("{stem}_{suffix:03}.mp4"));
+                    suffix += 1;
+                    if !reserved.contains(&reserve_key(&candidate)) {
+                        return TargetResolution::Write(candidate);
+                    }
+                }
+            }
         }
         ConflictPolicy::Skip => {
             let name = format_template(template, video_stem, episode, *seq);
             *seq += 1;
             let candidate = output_dir.join(name);
-            if candidate.exists() || reserved.contains(&candidate) {
+            if candidate.exists() || reserved.contains(&reserve_key(&candidate)) {
                 TargetResolution::Skip(candidate)
             } else {
                 TargetResolution::Write(candidate)
             }
         }
         ConflictPolicy::Increment => {
-            let has_counter = template.contains("{n}") || template.contains("{n:03}");
-            loop {
-                let candidate_name = if has_counter {
-                    format_template(template, video_stem, episode, *seq)
-                } else if *seq == 1 {
-                    format_template(template, video_stem, episode, 1)
-                } else {
-                    let base = format_template(template, video_stem, episode, 1);
-                    let stem = base.strip_suffix(".mp4").unwrap_or(&base);
-                    format!("{stem}_{:03}.mp4", *seq)
-                };
+            if has_counter {
+                loop {
+                    let candidate_name = format_template(template, video_stem, episode, *seq);
+                    *seq += 1;
+                    let path = output_dir.join(candidate_name);
+                    if !path.exists() && !reserved.contains(&reserve_key(&path)) {
+                        return TargetResolution::Write(path);
+                    }
+                }
+            } else {
+                let base = format_template(template, video_stem, episode, *seq);
                 *seq += 1;
-                let path = output_dir.join(candidate_name);
-                if !path.exists() && !reserved.contains(&path) {
-                    return TargetResolution::Write(path);
+                let base_path = output_dir.join(&base);
+                if !base_path.exists() && !reserved.contains(&reserve_key(&base_path)) {
+                    return TargetResolution::Write(base_path);
+                }
+                let stem = strip_mp4_extension(&base);
+                let mut suffix = 2usize;
+                loop {
+                    let path = output_dir.join(format!("{stem}_{suffix:03}.mp4"));
+                    suffix += 1;
+                    if !path.exists() && !reserved.contains(&reserve_key(&path)) {
+                        return TargetResolution::Write(path);
+                    }
                 }
             }
         }
@@ -381,15 +489,18 @@ fn publish_path(
     mut temp: TempPath,
     target: &Path,
     policy: ConflictPolicy,
-) -> Result<PathBuf, String> {
+) -> Result<Option<PathBuf>, String> {
     if matches!(policy, ConflictPolicy::Overwrite) {
         temp.persist(target)
             .map_err(|e| format!("{}: {}", target.display(), e.error))?;
-        return Ok(target.to_path_buf());
+        return Ok(Some(target.to_path_buf()));
     }
     match temp.persist_noclobber(target) {
-        Ok(()) => Ok(target.to_path_buf()),
+        Ok(()) => Ok(Some(target.to_path_buf())),
         Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => {
+            if matches!(policy, ConflictPolicy::Skip) {
+                return Ok(None);
+            }
             temp = e.path;
             let parent = target.parent().unwrap_or_else(|| Path::new("."));
             let stem = target
@@ -402,7 +513,7 @@ fn publish_path(
                 let fallback = parent.join(format!("{stem}_{n:03}.{ext}"));
                 n += 1;
                 match temp.persist_noclobber(&fallback) {
-                    Ok(()) => return Ok(fallback),
+                    Ok(()) => return Ok(Some(fallback)),
                     Err(err) if err.error.kind() == std::io::ErrorKind::AlreadyExists => {
                         temp = err.path;
                     }
@@ -442,6 +553,13 @@ fn publish_manifest(
     }
 }
 
+fn check_cancelled(cancel: Option<&AtomicBool>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        return Err("Экспорт отменён".into());
+    }
+    Ok(())
+}
+
 pub fn to_ns(seconds: f64) -> Result<i64, String> {
     let ticks = (seconds * NS as f64).round();
     if (0.0..(i64::MAX / 2) as f64).contains(&ticks) {
@@ -451,9 +569,26 @@ pub fn to_ns(seconds: f64) -> Result<i64, String> {
     }
 }
 
+/// Compute CFR frame slot start timestamp in nanoseconds for frame `index` at `fps`.
+pub(crate) fn cfr_slot_pts_ns(index: u64, fps: u32) -> i64 {
+    let fps = i128::from(fps.max(1));
+    ((i128::from(index) * i128::from(NS) + fps / 2) / fps) as i64
+}
+
+/// Returns `true` when the midpoint of CFR frame `index` falls strictly before `end_ns`.
+pub(crate) fn cfr_slot_fits_before(index: u64, fps: u32, end_ns: i64) -> bool {
+    if end_ns <= 0 {
+        return false;
+    }
+    let fps = i128::from(fps.max(1));
+    let midpoint_ns = ((2 * i128::from(index) + 1) * i128::from(NS)) / (2 * fps);
+    midpoint_ns < i128::from(end_ns)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn export_window(
     path: &Path,
+    origin_ns: i64,
     destination: &Path,
     start: i64,
     end: i64,
@@ -463,23 +598,26 @@ fn export_window(
     on_progress: &mut dyn FnMut(f32),
     cancel: Option<&AtomicBool>,
 ) -> Result<(), String> {
-    let mut video = Video::open(path, 8).map_err(|e| e.to_string())?;
-    let mut first = video
-        .next_picture()
-        .map_err(|e| e.to_string())?
-        .ok_or("Нет кадров видео")?;
-    let origin = first.pts_ns();
-    let absolute_start = origin
-        .checked_add(start)
-        .ok_or("Переполнение времени эпизода")?;
     let stop = end - start;
     if stop <= 0 {
         return Err("Пустой эпизод".into());
     }
-    if let Ok(Some((positioned, picture))) = Video::open_at_keyframe(path, 8, absolute_start) {
-        video = positioned;
-        first = picture;
-    }
+    let absolute_start = origin_ns
+        .checked_add(start)
+        .ok_or("Переполнение времени эпизода")?;
+
+    let (mut video, first) = match Video::open_at_keyframe(path, 8, absolute_start) {
+        Ok(Some(positioned)) => positioned,
+        _ => {
+            let mut video = Video::open(path, 8).map_err(|e| e.to_string())?;
+            let first = video
+                .next_picture()
+                .map_err(|e| e.to_string())?
+                .ok_or("Нет кадров видео")?;
+            (video, first)
+        }
+    };
+
     let (width, height) = first.dimensions();
     let out_fps = params.target_fps.unwrap_or(source_fps);
     let sink_config = SinkConfig {
@@ -505,26 +643,110 @@ fn export_window(
 
     let mut pending = first;
     let mut previous = pending.pts_ns() - absolute_start;
-    let mut pts = 0i64;
     let mut frame_buf = Vec::new();
     let mut rgb_scratch = Vec::new();
-    let min_step_ns = params
-        .target_fps
-        .map_or(100, |fps| (NS / i64::from(fps)).max(100));
 
-    while let Some(picture) = video.next_picture().map_err(|e| e.to_string())? {
-        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
-            return Err("Экспорт отменён".into());
+    if let Some(target_fps) = params.target_fps {
+        let mut frame_index = 0u64;
+        while let Some(picture) = video.next_picture().map_err(|e| e.to_string())? {
+            check_cancelled(cancel)?;
+            let next = picture.pts_ns() - absolute_start;
+            if next < previous {
+                return Err("Время кадров AV1 идёт в обратном порядке".into());
+            }
+            previous = next;
+            let interval_end = next.min(stop);
+            while cfr_slot_fits_before(frame_index, target_fps, interval_end) {
+                check_cancelled(cancel)?;
+                let slot_start = cfr_slot_pts_ns(frame_index, target_fps);
+                let slot_end = cfr_slot_pts_ns(frame_index + 1, target_fps).min(stop);
+                if slot_end / 100 <= slot_start / 100 {
+                    break;
+                }
+                write_video_sample(
+                    sink.as_mut(),
+                    pixel_format,
+                    &mut audio_cursor,
+                    &pending,
+                    &mut frame_buf,
+                    &mut rgb_scratch,
+                    (width, height),
+                    slot_start,
+                    slot_end,
+                )?;
+                frame_index += 1;
+                on_progress((slot_end as f32 / stop as f32).clamp(0.0, 1.0));
+            }
+            if next >= stop {
+                break;
+            }
+            pending = picture;
         }
-        let next = picture.pts_ns() - absolute_start;
-        if next < previous {
-            return Err("Время кадров AV1 идёт в обратном порядке".into());
+
+        while cfr_slot_fits_before(frame_index, target_fps, stop) {
+            check_cancelled(cancel)?;
+            let slot_start = cfr_slot_pts_ns(frame_index, target_fps);
+            let slot_end = cfr_slot_pts_ns(frame_index + 1, target_fps).min(stop);
+            if slot_end / 100 <= slot_start / 100 {
+                break;
+            }
+            write_video_sample(
+                sink.as_mut(),
+                pixel_format,
+                &mut audio_cursor,
+                &pending,
+                &mut frame_buf,
+                &mut rgb_scratch,
+                (width, height),
+                slot_start,
+                slot_end,
+            )?;
+            frame_index += 1;
         }
-        previous = next;
-        if next >= stop {
-            break;
+        if frame_index == 0 {
+            write_video_sample(
+                sink.as_mut(),
+                pixel_format,
+                &mut audio_cursor,
+                &pending,
+                &mut frame_buf,
+                &mut rgb_scratch,
+                (width, height),
+                0,
+                stop.max(100),
+            )?;
         }
-        if next > pts && (next - pts >= min_step_ns) && (next / 100 > pts / 100) {
+    } else {
+        let mut pts = 0i64;
+        while let Some(picture) = video.next_picture().map_err(|e| e.to_string())? {
+            check_cancelled(cancel)?;
+            let next = picture.pts_ns() - absolute_start;
+            if next < previous {
+                return Err("Время кадров AV1 идёт в обратном порядке".into());
+            }
+            previous = next;
+            if next >= stop {
+                break;
+            }
+            if next > pts && next / 100 > pts / 100 {
+                write_video_sample(
+                    sink.as_mut(),
+                    pixel_format,
+                    &mut audio_cursor,
+                    &pending,
+                    &mut frame_buf,
+                    &mut rgb_scratch,
+                    (width, height),
+                    pts,
+                    next,
+                )?;
+                pts = next;
+                on_progress((pts as f32 / stop as f32).clamp(0.0, 1.0));
+            }
+            pending = picture;
+        }
+
+        if stop / 100 > pts / 100 {
             write_video_sample(
                 sink.as_mut(),
                 pixel_format,
@@ -534,39 +756,21 @@ fn export_window(
                 &mut rgb_scratch,
                 (width, height),
                 pts,
-                next,
+                stop,
             )?;
-            pts = next;
-            on_progress((pts as f32 / stop as f32).clamp(0.0, 1.0));
+        } else if pts == 0 {
+            write_video_sample(
+                sink.as_mut(),
+                pixel_format,
+                &mut audio_cursor,
+                &pending,
+                &mut frame_buf,
+                &mut rgb_scratch,
+                (width, height),
+                0,
+                stop.max(100),
+            )?;
         }
-        pending = picture;
-    }
-
-    if stop / 100 > pts / 100 {
-        write_video_sample(
-            sink.as_mut(),
-            pixel_format,
-            &mut audio_cursor,
-            &pending,
-            &mut frame_buf,
-            &mut rgb_scratch,
-            (width, height),
-            pts,
-            stop,
-        )?;
-    } else if pts == 0 {
-        let min_stop = stop.max(100);
-        write_video_sample(
-            sink.as_mut(),
-            pixel_format,
-            &mut audio_cursor,
-            &pending,
-            &mut frame_buf,
-            &mut rgb_scratch,
-            (width, height),
-            0,
-            min_stop,
-        )?;
     }
 
     if let Some(cursor) = &mut audio_cursor {
@@ -637,7 +841,37 @@ impl AudioCursor<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+
+    #[test]
+    fn unicode_filenames_preserve_character_boundaries_and_case_insensitive_keys() {
+        let ep = json!({"victim": "Игрок1"});
+        assert_eq!(format_template("{victim}", "demo", &ep, 1), "Игрок1.mp4");
+        assert_eq!(strip_mp4_extension("🎬а"), "🎬а");
+        assert_eq!(strip_mp4_extension("клип.Mp4"), "клип");
+        assert_eq!(
+            reserve_key(Path::new("Клип.mp4")),
+            reserve_key(Path::new("клип.mp4"))
+        );
+    }
+
+    #[test]
+    fn skip_never_creates_a_copy_when_target_appears_during_export() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = tempfile::NamedTempFile::new_in(dir.path())
+            .unwrap()
+            .into_temp_path();
+        let target = dir.path().join("clip.mp4");
+        fs::write(&target, b"existing").unwrap();
+        assert_eq!(
+            publish_path(staged, &target, ConflictPolicy::Skip).unwrap(),
+            None
+        );
+        assert_eq!(fs::read(target).unwrap(), b"existing");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
 
     #[test]
     fn template_formats_and_sanitizes_fields() {
@@ -648,5 +882,146 @@ mod tests {
         });
         let name = format_template("{video}_{n:03}_{victim}_{killer}_{t}", "demo:clip", &ep, 2);
         assert_eq!(name, "demo_clip_002_Blue_The_Subject_1_23.3s.mp4");
+    }
+
+    #[test]
+    fn format_template_handles_reserved_names_case_insensitive_ext_and_unknown_killer() {
+        let ep = json!({
+            "t": 12.0,
+            "victim": "Blue",
+            "killer": "не определён"
+        });
+        assert_eq!(
+            format_template("{video}_{killer}.MP4", "match", &ep, 1),
+            "match_unknown.mp4"
+        );
+        assert_eq!(format_template("CON", "match", &ep, 1), "_CON.mp4");
+        assert_eq!(format_template("nul.mp4", "match", &ep, 1), "_nul.mp4");
+    }
+
+    #[test]
+    fn resolve_output_target_deduplicates_overwrite_and_increment_without_counter() {
+        let dir = tempfile::tempdir().unwrap();
+        let ep_blue = json!({"t": 10.0, "victim": "Blue", "killer": "Yellow"});
+        let ep_yellow = json!({"t": 20.0, "victim": "Yellow", "killer": "Blue"});
+        let ep_blue_lower = json!({"t": 30.0, "victim": "blue", "killer": "Green"});
+
+        // Overwrite must still avoid overwriting earlier clips from the same export batch.
+        let mut seq = 1usize;
+        let mut reserved = HashSet::new();
+        let first = resolve_output_target(
+            dir.path(),
+            "{video}_{victim}",
+            ConflictPolicy::Overwrite,
+            "match",
+            &ep_blue,
+            &mut seq,
+            &reserved,
+        );
+        let TargetResolution::Write(p1) = first else {
+            panic!("expected Write");
+        };
+        assert_eq!(p1.file_name().unwrap(), "match_Blue.mp4");
+        reserved.insert(reserve_key(&p1));
+
+        let second = resolve_output_target(
+            dir.path(),
+            "{video}_{victim}",
+            ConflictPolicy::Overwrite,
+            "match",
+            &ep_blue_lower,
+            &mut seq,
+            &reserved,
+        );
+        let TargetResolution::Write(p2) = second else {
+            panic!("expected Write");
+        };
+        assert_eq!(p2.file_name().unwrap(), "match_blue_002.mp4");
+
+        // Increment without {n} should keep distinct names bare and only suffix collisions.
+        let mut seq = 1usize;
+        let mut reserved = HashSet::new();
+        let r1 = resolve_output_target(
+            dir.path(),
+            "{video}_{victim}.MP4",
+            ConflictPolicy::Increment,
+            "match",
+            &ep_blue,
+            &mut seq,
+            &reserved,
+        );
+        let TargetResolution::Write(q1) = r1 else {
+            panic!("expected Write");
+        };
+        assert_eq!(q1.file_name().unwrap(), "match_Blue.mp4");
+        reserved.insert(reserve_key(&q1));
+
+        let r2 = resolve_output_target(
+            dir.path(),
+            "{video}_{victim}.MP4",
+            ConflictPolicy::Increment,
+            "match",
+            &ep_yellow,
+            &mut seq,
+            &reserved,
+        );
+        let TargetResolution::Write(q2) = r2 else {
+            panic!("expected Write");
+        };
+        assert_eq!(q2.file_name().unwrap(), "match_Yellow.mp4");
+        reserved.insert(reserve_key(&q2));
+
+        let r3 = resolve_output_target(
+            dir.path(),
+            "{video}_{victim}.MP4",
+            ConflictPolicy::Increment,
+            "match",
+            &ep_blue,
+            &mut seq,
+            &reserved,
+        );
+        let TargetResolution::Write(q3) = r3 else {
+            panic!("expected Write");
+        };
+        assert_eq!(q3.file_name().unwrap(), "match_Blue_002.mp4");
+    }
+
+    #[test]
+    fn target_fps_cfr_pacing_preserves_60fps_and_resamples_accurately() {
+        // 60 FPS source with 1ms WebM timestamps -> 60 FPS target must emit 1:1 (60 frames/sec).
+        let mut idx = 0u64;
+        let mut counts = Vec::new();
+        for frame in 1..=60 {
+            let end_ns = ((frame as f64) * 1000.0 / 60.0).round() as i64 * 1_000_000;
+            let mut emitted = 0u64;
+            while cfr_slot_fits_before(idx, 60, end_ns) {
+                idx += 1;
+                emitted += 1;
+            }
+            counts.push(emitted);
+        }
+        assert_eq!(idx, 60);
+        assert!(counts.iter().all(|&c| c == 1));
+
+        // 60 FPS source with 1ms timestamps -> 30 FPS target must emit 30 frames/sec (not 20).
+        let mut idx = 0u64;
+        for frame in 1..=60 {
+            let end_ns = ((frame as f64) * 1000.0 / 60.0).round() as i64 * 1_000_000;
+            while cfr_slot_fits_before(idx, 30, end_ns) {
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, 30);
+
+        // 30 FPS source with 1ms timestamps -> 60 FPS target must emit 60 frames/sec.
+        let mut idx = 0u64;
+        for frame in 1..=30 {
+            let end_ns = ((frame as f64) * 1000.0 / 30.0).round() as i64 * 1_000_000;
+            while cfr_slot_fits_before(idx, 60, end_ns) {
+                idx += 1;
+            }
+        }
+        assert_eq!(idx, 60);
+        assert_eq!(cfr_slot_pts_ns(60, 60), NS);
     }
 }

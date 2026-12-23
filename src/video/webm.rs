@@ -3,6 +3,7 @@ use std::{
     fs::File,
     io::{self, BufReader, Read, Seek, SeekFrom},
     path::Path,
+    sync::atomic::{AtomicBool, Ordering},
 };
 
 use matroska_demuxer::{Frame, MatrixCoefficients, MatroskaFile, TrackType};
@@ -221,6 +222,14 @@ impl Video {
 
 /// Inspect WebM container metadata, falling back to packet scanning when duration/FPS are missing.
 pub fn probe_metadata(path: &Path) -> std::result::Result<VideoMetadata, String> {
+    probe_metadata_cancellable(path, None)
+}
+
+/// Inspect WebM container metadata with optional cancellation support.
+pub fn probe_metadata_cancellable(
+    path: &Path,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<VideoMetadata, String> {
     let mut demux = MatroskaFile::open(
         BufferedFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?,
     )
@@ -287,6 +296,9 @@ pub fn probe_metadata(path: &Path) -> std::result::Result<VideoMetadata, String>
     let need_full_scan = header_duration.is_none();
     let need_fps = header_fps.is_none();
     while demux.next_frame(&mut frame).map_err(|e| e.to_string())? {
+        if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+            return Err("Чтение метаданных отменено".into());
+        }
         let pts = frame
             .timestamp
             .checked_mul(scale)
@@ -418,7 +430,7 @@ fn config_obus(codec_private: &[u8]) -> Result<&[u8]> {
 
 // The demuxer seeks to EOF and back to check each element's declared size.
 // Delay these logical seeks so they do not invalidate the read buffer.
-struct BufferedFile {
+pub(crate) struct BufferedFile {
     reader: BufReader<File>,
     length: u64,
     position: u64,
@@ -426,7 +438,7 @@ struct BufferedFile {
 }
 
 impl BufferedFile {
-    fn open(path: &Path) -> io::Result<Self> {
+    pub(crate) fn open(path: &Path) -> io::Result<Self> {
         let file = File::open(path)?;
         let length = file.metadata()?.len();
         Ok(Self {

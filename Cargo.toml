@@ -1,6 +1,6 @@
 [package]
 name = "cs2-replay-clips"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 rust-version = "1.100"
 description = "Extract CS2 death episodes from AV1 WebM replays and export them to MP4 on Windows, Linux, and macOS"
@@ -19,12 +19,13 @@ libc = "0.2"
 lewton = { version = "=0.10.2", default-features = false }
 matroska-demuxer = "=0.8.1"
 opus-decoder = "=0.1.1"
+# `bitdepth_16` is required alongside `rav1d/asm` in rav1d 1.1.0 to satisfy ASM symbol references.
 rav1d = { version = "=1.1.0", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
 openh264 = { version = "0.9", optional = true }
-zvidlib-aac-encoder = { version = "0.5", optional = true }
+zvidlib-aac-encoder = { version = "=0.5.796", optional = true }
 zvidlib-container = { version = "=0.5.796", optional = true }
 zvidlib-core = { version = "=0.5.796", optional = true }
 eframe = { version = "0.38", optional = true, default-features = false, features = ["clipboard", "default_fonts", "system_fonts", "glow", "persistence", "x11", "wayland"] }

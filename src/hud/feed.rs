@@ -59,7 +59,7 @@ fn glyphs() -> &'static [Glyph; 6] {
     })
 }
 
-pub(super) fn subject_kills(top: &Top, pitch: isize) -> HashSet<Key> {
+pub(super) fn subject_kills(top: &Top<'_>, pitch: isize) -> HashSet<Key> {
     let scale = pitch as f64 / 58.0;
     let left = rounded(top.width as f64 * 0.62);
     let y0 = rounded(40.0 * scale);
@@ -172,7 +172,7 @@ struct Corner {
 }
 
 impl Corner {
-    fn sample(top: &Top, scale: f64) -> Self {
+    fn sample(top: &Top<'_>, scale: f64) -> Self {
         let height = rounded(top.height as f64 / scale) as usize;
         let mut pixels = Vec::with_capacity(height * WIDTH);
         let mut teams = Vec::with_capacity(height * WIDTH);
@@ -208,7 +208,10 @@ impl Corner {
 
     fn victim(&self, y: usize) -> Option<(Key, usize, usize)> {
         let x0 = WIDTH - 102;
-        let y0 = y - 3;
+        let y0 = y.saturating_sub(3);
+        if y0 >= self.height {
+            return None;
+        }
         let height = (self.height - y0).min(18);
         if height < 12 {
             return None;
@@ -376,7 +379,7 @@ impl KillFeed {
         }
     }
 
-    pub(super) fn observe(&mut self, top: &Top, time: f64) {
+    pub(super) fn observe(&mut self, top: &Top<'_>, time: f64) {
         self.rows
             .retain(|_, row| time - row.last_seen <= 2.0 * self.sample_gap);
         if top.width < rounded(WIDTH as f64 * self.scale) as usize {

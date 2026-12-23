@@ -1,7 +1,5 @@
 //! Decode a WebM audio track and trim it onto one or more replay video windows.
 use std::{
-    fs::File,
-    io::BufReader,
     path::Path,
     sync::atomic::{AtomicBool, Ordering},
 };
@@ -13,6 +11,8 @@ use lewton::{
 };
 use matroska_demuxer::{Frame, MatroskaFile, TrackType};
 use opus_decoder::OpusDecoder;
+
+use crate::video::webm::BufferedFile;
 
 #[derive(Debug)]
 pub struct Audio {
@@ -183,6 +183,25 @@ pub fn load_batch(
     windows: &[(i64, i64)],
     cancel: Option<&AtomicBool>,
 ) -> Result<Vec<Option<Audio>>, String> {
+    load_batch_with_progress(
+        path,
+        video_origin_ns,
+        track_index,
+        windows,
+        &mut |_, _| {},
+        cancel,
+    )
+}
+
+/// Decode the selected audio track once, reporting completed windows as decoding advances.
+pub fn load_batch_with_progress(
+    path: &Path,
+    video_origin_ns: i64,
+    track_index: usize,
+    windows: &[(i64, i64)],
+    on_progress: &mut dyn FnMut(usize, usize),
+    cancel: Option<&AtomicBool>,
+) -> Result<Vec<Option<Audio>>, String> {
     if windows.is_empty() {
         return Ok(Vec::new());
     }
@@ -191,8 +210,8 @@ pub fn load_batch(
             return Err("неверные границы аудио".into());
         }
     }
-    let file = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
-    let mut demux = MatroskaFile::open(BufReader::new(file)).map_err(|e| e.to_string())?;
+    let buffered = BufferedFile::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let mut demux = MatroskaFile::open(buffered).map_err(|e| e.to_string())?;
     let mut audio_tracks = demux
         .tracks()
         .iter()
@@ -222,6 +241,7 @@ pub fn load_batch(
     struct TargetWindow {
         start: i64,
         end: i64,
+        completed: bool,
         pcm: Vec<i16>,
     }
 
@@ -245,9 +265,16 @@ pub fn load_batch(
         pcm.try_reserve_exact(value_count)
             .map_err(|e| e.to_string())?;
         pcm.resize(value_count, 0);
-        targets.push(TargetWindow { start, end, pcm });
+        targets.push(TargetWindow {
+            start,
+            end,
+            completed: false,
+            pcm,
+        });
     }
 
+    let total_targets = targets.len();
+    let mut completed_targets = 0usize;
     let mut frame = Frame::default();
     let mut decoded = Vec::new();
     let mut previous_tick = None;
@@ -280,6 +307,7 @@ pub fn load_batch(
         let packet_end = at + (decoded.len() / n) as i64;
         previous_tick = Some(frame.timestamp);
         next_sample = Some(packet_end);
+        let mut newly_completed = 0usize;
         for target in &mut targets {
             let left = target.start.max(at);
             let right = target.end.min(packet_end);
@@ -289,7 +317,18 @@ pub fn load_batch(
                 let values = (right - left) as usize * n;
                 target.pcm[dst..dst + values].copy_from_slice(&decoded[source..source + values]);
             }
+            if !target.completed && packet_end >= target.end {
+                target.completed = true;
+                newly_completed += 1;
+            }
         }
+        if newly_completed > 0 {
+            completed_targets += newly_completed;
+            on_progress(completed_targets, total_targets);
+        }
+    }
+    if completed_targets < total_targets {
+        on_progress(total_targets, total_targets);
     }
 
     Ok(targets

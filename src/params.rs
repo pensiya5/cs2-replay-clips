@@ -1,29 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TeamSide {
-    Left,
-    Right,
-}
-
-impl TeamSide {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Left => "left",
-            Self::Right => "right",
-        }
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Left => "Левая команда (CT)",
-            Self::Right => "Правая команда (T)",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClipParams {
@@ -179,7 +156,6 @@ impl H264Profile {
 pub enum EncoderBackendChoice {
     #[default]
     Auto,
-    #[cfg(windows)]
     MediaFoundation,
     Ffmpeg,
     BuiltIn,
@@ -189,7 +165,6 @@ impl EncoderBackendChoice {
     pub fn label(self) -> &'static str {
         match self {
             Self::Auto => "Авто (рекомендуется)",
-            #[cfg(windows)]
             Self::MediaFoundation => "Windows Media Foundation",
             Self::Ffmpeg => "FFmpeg (системный)",
             Self::BuiltIn => "Встроенный (OpenH264)",
@@ -381,5 +356,13 @@ mod tests {
             ..ExportParams::default()
         };
         assert!(bad_template.validate().is_err());
+    }
+
+    #[test]
+    fn deserializes_media_foundation_preset_on_all_platforms() {
+        let loaded: AppSettings =
+            serde_json::from_str(r#"{"export":{"encoder":"media_foundation"}}"#).unwrap();
+        assert_eq!(loaded.export.encoder, EncoderBackendChoice::MediaFoundation);
+        assert!(loaded.validate().is_ok());
     }
 }

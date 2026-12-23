@@ -20,6 +20,14 @@ jobs:
           persist-credentials: false
       - name: Update Rust
         run: rustup update stable
+      - name: Check formatting
+        run: cargo +stable fmt --check
+      - name: Clippy (CLI + GUI + Built-in encoder)
+        run: cargo +stable clippy --locked --all-targets --no-default-features --features gui,builtin-encoder -- -D warnings
+      - name: Check headless CLI feature combination
+        run: cargo +stable check --locked --no-default-features --all-targets
+      - name: Check GUI-only feature combination
+        run: cargo +stable check --locked --no-default-features --features gui --all-targets
       - name: Build CLI + GUI + Built-in encoder (without NASM)
         run: cargo +stable build --locked --release --no-default-features --features gui,builtin-encoder
       - name: Run tests (without NASM)

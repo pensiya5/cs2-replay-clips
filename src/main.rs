@@ -7,7 +7,7 @@ fn main() -> ExitCode {
     if args.peek().is_none() {
         #[cfg(feature = "gui")]
         {
-            return match cs2_replay_clips::gui::run(None, None) {
+            return match cs2_replay_clips::gui::run_with_options(cli::GuiLaunchOptions::default()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("cs2-replay-clips: {error}");
@@ -19,10 +19,10 @@ fn main() -> ExitCode {
 
     match cli::run(args) {
         Ok(CliAction::Exit) => ExitCode::SUCCESS,
-        Ok(CliAction::LaunchGui { video, save_dir }) => {
+        Ok(CliAction::LaunchGui(options)) => {
             #[cfg(feature = "gui")]
             {
-                match cs2_replay_clips::gui::run(video, save_dir) {
+                match cs2_replay_clips::gui::run_with_options(*options) {
                     Ok(()) => ExitCode::SUCCESS,
                     Err(error) => {
                         eprintln!("cs2-replay-clips: {error}");
@@ -32,7 +32,7 @@ fn main() -> ExitCode {
             }
             #[cfg(not(feature = "gui"))]
             {
-                let _ = (video, save_dir);
+                let _ = options;
                 eprintln!("cs2-replay-clips: GUI отключён при сборке (добавьте --features gui)");
                 ExitCode::FAILURE
             }
